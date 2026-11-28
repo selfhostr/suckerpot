@@ -766,7 +766,9 @@ def test_export_carries_a_trap_pack_key_override_and_import_takes_it(
 
 # A minisign public key ("Ed", key id, Ed25519 key) and the start of a secret key line, which
 # also begins with "RW" (fake values).
-PACK_KEY = "RWQHBwcHBwcHBwABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4f"  # gitleaks:allow (a fake public key)
+PACK_KEY = (
+    "RWQHBwcHBwcHBwABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4f"  # gitleaks:allow (a fake public key)
+)
 SECRET_LIKE = "RWRTY0Iy" + "A" * 140  # gitleaks:allow (a fake value: the test checks it is refused)
 
 
