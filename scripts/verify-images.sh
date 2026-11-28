@@ -19,6 +19,10 @@
 # sensor image, not only the enabled ones: the switches come from the core's export and can change
 # with the next import, and a sensor turned on later must still start from a verified image. One
 # host (role all, the default) verifies every image, as before. An explicit --only list wins.
+# The role is read from .env only (an environment value that disagrees is refused), and before
+# anything is verified, the images the compose stack of this host would run are compared with that
+# list: an image of this release outside it (a profile, an overlay, an override) is refused, so
+# the `pull --policy missing` that follows can never fetch an image nobody verified.
 #
 # The version comes from the argument, then SUCKERPOT_VERSION (environment or .env). The registry
 # prefix comes from SUCKERPOT_IMAGE_PREFIX (same lookup, default ghcr.io/selfhostr/suckerpot); the
@@ -64,8 +68,16 @@ while [ $# -gt 0 ]; do
     *) break ;;
   esac
 done
-role=$(get SUCKERPOT_ROLE all)
+# The role comes from .env, the file the stack itself is rendered from.
+role=all
+if [ -f .env ]; then
+  role=$(sed -n "s/^SUCKERPOT_ROLE=//p" .env | tail -n 1 | tr -d "\"' \r")
+  role=${role:-all}
+fi
 case $role in all | core | sensors) ;; *) die "SUCKERPOT_ROLE must be all, core or sensors (it is '$role')" ;; esac
+if [ -n "${SUCKERPOT_ROLE:-}" ] && [ "$SUCKERPOT_ROLE" != "$role" ]; then
+  die "SUCKERPOT_ROLE in the environment ($SUCKERPOT_ROLE) is not the role in .env ($role): unset it"
+fi
 if [ -n "$only" ]; then
   for name in $only; do
     case " $IMAGES " in *" $name "*) ;; *) die "unknown image name: $name" ;; esac
@@ -105,8 +117,8 @@ if [ "$ships_hubproxy" = 0 ]; then
   if [ "$(get SUCKERPOT_STACK_MODE full)" = participant ]; then
     die "$version has no hubproxy image; a participant install needs a release from v0.6.0 on"
   fi
-  if [ "$role" = sensors ] && [ -z "$only" ]; then
-    die "$version has no hubproxy image; a sensors host needs it for the sensorlink relay"
+  if [ "$role" != all ] && [ -z "$only" ]; then
+    die "$version has no hubproxy image; a split node needs it for its link relays (corelink, sensorlink)"
   fi
   case " $IMAGES " in
     *" hubproxy "*)
@@ -124,6 +136,20 @@ repo=${prefix#ghcr.io/}
 # case-insensitively because GHCR names are lower case and GitHub account names are not.
 escaped=$(printf '%s' "$repo" | sed 's/\./\\./g')
 identity="^https://github\\.com/$escaped/\\.github/workflows/release\\.yml@refs/tags/$(printf '%s' "$version" | sed 's/\./\\./g')\$"
+
+# A split host verifies part of the images only: everything its compose stack would run must be in
+# that part. Compared by name (the stack may still name the running version, before the update).
+if [ "$role" != all ] && [ -z "$only" ]; then
+  rendered=$(dc config --images 2> /dev/null) || die "could not list the images of this host's stack (docker compose config failed)"
+  outside=""
+  while IFS= read -r ref; do
+    case $ref in "$prefix-"*) ;; *) continue ;; esac
+    name=${ref#"$prefix-"}
+    name=${name%%[:@]*}
+    case " $IMAGES " in *" $name "*) ;; *) outside="${outside:+$outside }$name" ;; esac
+  done <<< "$rendered"
+  [ -z "$outside" ] || die "the stack of this $role host would run image(s) the role does not verify: $outside. Check COMPOSE_PROFILES, COMPOSE_FILE and the environment; nothing was verified or pulled"
+fi
 
 auth=()
 if [ "${VERIFY_IMAGES_NO_AUTH:-0}" != 1 ] && [ -f "$HOME/.docker/config.json" ]; then

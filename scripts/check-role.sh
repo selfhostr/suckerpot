@@ -3,7 +3,7 @@
 # environment or .env. Prints variable NAMES only, never values. Exit 0 when the settings agree.
 #   - SUCKERPOT_ROLE is all (default), core or sensors; core and sensors run on Docker only;
 #   - COMPOSE_FILE lists exactly the overlay of the role (none for all), and never both;
-#   - core: a full install; SENSORS_LINK_BIND is one IPv4 address (not 0.0.0.0, not loopback),
+#   - core: a full install, without the remote-sensors profile; SENSORS_LINK_BIND is one IPv4 address (not 0.0.0.0, not loopback),
 #     SENSORS_LINK_PORT a port that is not the dashboard or admin SSH port, and the TLS material
 #     of scripts/split.sh link-init is present;
 #   - sensors: no participant overlay, COMPOSE_PROFILES empty, SENSORS_LINK_HOST an IPv4 address,
@@ -60,6 +60,11 @@ case $role in
     has docker-compose.core.yml || err "SUCKERPOT_ROLE=core needs docker-compose.core.yml in COMPOSE_FILE (./scripts/split.sh role core)"
     has docker-compose.sensors.yml && err "COMPOSE_FILE must not list docker-compose.sensors.yml on the core"
     [ "$(get SUCKERPOT_STACK_MODE full)" = full ] || err "a split node is a full install (SUCKERPOT_STACK_MODE=full)"
+    # remote-sensors is the profile that keeps the sensors off the core: set, it would start them
+    # here (and their images would skip the image check, which leaves sensor images out on a core).
+    case ",$(get COMPOSE_PROFILES "")," in
+      *,remote-sensors,*) err "COMPOSE_PROFILES must not list remote-sensors on the core (the sensors run on the sensors host)" ;;
+    esac
     bind=$(get SENSORS_LINK_BIND "")
     usable_ipv4 "$bind" || err "SENSORS_LINK_BIND must be the core's tunnel address, one IPv4 address (not 0.0.0.0, not loopback)"
     port=$(get SENSORS_LINK_PORT 6379)
