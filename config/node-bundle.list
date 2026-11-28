@@ -12,6 +12,8 @@ docker-compose.lowmem.yml
 docker-compose.lite.yml
 docker-compose.participant.yml
 docker-compose.podman.yml
+docker-compose.core.yml
+docker-compose.sensors.yml
 config/network-defaults.env
 config/node-bundle.list
 netproto/suckerpot_netproto/data/pseudonym_words.txt
@@ -23,6 +25,7 @@ scripts/backup-db.sh
 scripts/backup-service.sh
 scripts/check-participant.sh
 scripts/check-ports.sh
+scripts/check-role.sh
 scripts/check-vpn-env.sh
 scripts/compose-fresh.sh
 scripts/edit.sh
@@ -37,6 +40,7 @@ scripts/move-admin-ssh.sh
 scripts/participant.sh
 scripts/restore-db.sh
 scripts/rollback.sh
+scripts/split.sh
 scripts/status.sh
 scripts/suckerpot.sh
 scripts/uninstall.sh

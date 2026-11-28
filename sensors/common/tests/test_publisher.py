@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import asyncio
+import base64
+import ssl
 from datetime import UTC, datetime
 from typing import Any
 
@@ -9,6 +12,7 @@ from redis.exceptions import ResponseError
 from redis.exceptions import TimeoutError as RedisTimeoutError
 
 from suckerpot_common import Event, EventPublisher
+from suckerpot_common.publisher import PinnedSSLConnection, PublisherConfigError, pinned_context
 
 
 def ev(i: int = 0) -> Event:
@@ -339,3 +343,178 @@ def test_budget_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("EVENTS_MAX_BYTES_BURST")
     p = EventPublisher.from_env()
     assert (p._rate, p._burst) == (200_000.0, 2_000_000.0)
+
+
+# --- Split nodes (M39): TLS to the core and retry over the link ---------------------------------
+
+CA_PEM = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n"
+CA_B64 = base64.b64encode(CA_PEM.encode()).decode()
+
+
+class FlakyRedis(FakeRedis):
+    """Fails the first ``n`` XADDs with ``exc``, then accepts."""
+
+    def __init__(self, exc: Exception, n: int) -> None:
+        super().__init__()
+        self.exc = exc
+        self.n = n
+        self.attempts = 0
+
+    async def xadd(self, *args: Any, **kwargs: Any) -> str:
+        self.attempts += 1
+        if self.attempts <= self.n:
+            raise self.exc
+        return await super().xadd(*args, **kwargs)
+
+
+def retrying(client: Any) -> tuple[EventPublisher, list[float]]:
+    slept: list[float] = []
+
+    async def sleep(seconds: float) -> None:
+        slept.append(seconds)
+
+    p = EventPublisher(host="unused", client=client, retry=True, sleep=sleep)
+    return p, slept
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [RedisConnectionError("refused"), RedisTimeoutError("timed out"), OSError("unreachable")],
+    ids=lambda e: type(e).__name__,
+)
+async def test_retry_keeps_the_event_through_a_link_outage(exc: Exception) -> None:
+    fake = FlakyRedis(exc, 6)
+    p, slept = retrying(fake)
+    assert await p.publish(ev()) is True
+    assert fake.attempts == 7
+    assert len(fake.calls) == 1
+    assert (p.published, p.dropped, p.retries) == (1, 0, 6)
+    # Backoff doubles from 0.5 s and is capped.
+    assert slept == [0.5, 1.0, 2.0, 4.0, 8.0, 15.0]
+    assert p.link_down_since is None
+    assert p.stats()["link_down"] is False
+
+
+async def test_retry_mode_still_drops_a_refusal() -> None:
+    p, slept = retrying(FailingRedis(ResponseError("OOM command not allowed")))
+    assert await p.publish(ev()) is False
+    assert slept == []
+    assert p.dropped_by_error == {"ResponseError": 1}
+
+
+async def test_retry_wait_is_cancellable() -> None:
+    p = EventPublisher(host="unused", client=FailingRedis(RedisConnectionError("x")), retry=True)
+    task = asyncio.create_task(p.publish(ev()))
+    await asyncio.sleep(0.05)
+    assert p.stats()["link_down"] is True
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+
+async def test_without_retry_a_link_error_still_drops() -> None:
+    p = pub(FailingRedis(RedisConnectionError("x")))
+    assert await p.publish(ev()) is False
+    assert p.retries == 0
+
+
+def test_from_env_defaults_are_todays_behaviour(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("REDIS_HOST", "redis")
+    for var in ("REDIS_TLS", "REDIS_TLS_CA", "EVENTS_RETRY", "EVENTS_SOCKET_TIMEOUT_S"):
+        monkeypatch.delenv(var, raising=False)
+    p = EventPublisher.from_env()
+    kw = p._redis.connection_pool.connection_kwargs
+    assert p._retry is False
+    assert kw["socket_timeout"] == 2.0
+    assert "ssl_ca_data" not in kw
+    assert p._redis.connection_pool.connection_class.__name__ == "Connection"
+
+
+def test_from_env_tls_and_retry(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("REDIS_HOST", "redis")
+    monkeypatch.setenv("REDIS_TLS", "1")
+    monkeypatch.setenv("REDIS_TLS_CA", CA_B64)
+    monkeypatch.setenv("EVENTS_RETRY", "1")
+    monkeypatch.setenv("EVENTS_SOCKET_TIMEOUT_S", "10")
+    p = EventPublisher.from_env()
+    pool = p._redis.connection_pool
+    kw = pool.connection_kwargs
+    assert pool.connection_class is PinnedSSLConnection
+    assert kw["pinned_ca"] == CA_PEM
+    assert kw["ssl_ca_data"] == CA_PEM
+    assert kw["ssl_cert_reqs"] == "required"
+    assert kw["ssl_check_hostname"] is True
+    assert kw["ssl_min_version"] == ssl.TLSVersion.TLSv1_2
+    assert kw["socket_timeout"] == 10.0
+    assert kw["socket_keepalive"] is True
+    assert p._retry is True
+
+
+@pytest.mark.parametrize("value", ["", "not base64!", base64.b64encode(b"hello").decode()])
+def test_from_env_refuses_a_bad_ca(monkeypatch: pytest.MonkeyPatch, value: str) -> None:
+    monkeypatch.setenv("REDIS_HOST", "redis")
+    monkeypatch.setenv("REDIS_TLS", "1")
+    monkeypatch.setenv("REDIS_TLS_CA", value)
+    with pytest.raises(PublisherConfigError):
+        EventPublisher.from_env()
+
+
+def test_socket_timeout_is_clamped(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("REDIS_HOST", "redis")
+    monkeypatch.setenv("EVENTS_SOCKET_TIMEOUT_S", "9999")
+    assert (
+        EventPublisher.from_env()._redis.connection_pool.connection_kwargs["socket_timeout"] == 60.0
+    )
+    monkeypatch.setenv("EVENTS_SOCKET_TIMEOUT_S", "nope")
+    assert (
+        EventPublisher.from_env()._redis.connection_pool.connection_kwargs["socket_timeout"] == 2.0
+    )
+
+
+# A real, public CA certificate made for these tests (its key was never kept).
+REAL_CA = """-----BEGIN CERTIFICATE-----
+MIIBhTCCASugAwIBAgIUMnLhaiSifsnvK5mtMcsgNrCuN/4wCgYIKoZIzj0EAwIw
+FzEVMBMGA1UEAwwMdGVzdC1saW5rLWNhMCAXDTI2MTEyODE4MDcxMFoYDzIxMjYx
+MTA0MTgwNzEwWjAXMRUwEwYDVQQDDAx0ZXN0LWxpbmstY2EwWTATBgcqhkjOPQIB
+BggqhkjOPQMBBwNCAASRYOssixg1WE4CHhVMt+c+lc3m5qSfJFOfP0ZHMZdB5LLc
+XeNyWVMppby0CHKDT7o3xt+LSfh+OJd6gsUxUeCMo1MwUTAdBgNVHQ4EFgQUMom3
+hj3dYEJF8oqO0quBKltAJEcwHwYDVR0jBBgwFoAUMom3hj3dYEJF8oqO0quBKltA
+JEcwDwYDVR0TAQH/BAUwAwEB/zAKBggqhkjOPQQDAgNIADBFAiEAwvgC9mWapwCm
+WEvM+Rrl01xNl4K4A2f246qcPi9TlCUCIEfG9tHVrVxnUbvj+fDRVNNOeurA+dsZ
+G2Aif/T+IC8K
+-----END CERTIFICATE-----
+"""
+
+
+def test_pinned_context_trusts_only_the_given_ca() -> None:
+    ctx = pinned_context(REAL_CA)
+    cas = ctx.get_ca_certs()
+    assert len(cas) == 1
+    assert cas[0]["subject"] == ((("commonName", "test-link-ca"),),)
+    assert ctx.verify_mode == ssl.CERT_REQUIRED
+    assert ctx.check_hostname is True
+    assert ctx.minimum_version == ssl.TLSVersion.TLSv1_2
+
+
+def test_connections_use_the_pinned_context(monkeypatch: pytest.MonkeyPatch) -> None:
+    """redis-py's own context would load the system store; ours replaces it."""
+    monkeypatch.setenv("REDIS_HOST", "redis")
+    monkeypatch.setenv("REDIS_TLS", "1")
+    monkeypatch.setenv("REDIS_TLS_CA", base64.b64encode(REAL_CA.encode()).decode())
+    conn = EventPublisher.from_env()._redis.connection_pool.make_connection()
+    ctx = conn.ssl_context.get()
+    assert len(ctx.get_ca_certs()) == 1
+    default = ssl.create_default_context()
+    assert ctx is not default
+
+
+async def test_check_link_reports_the_error_kind() -> None:
+    class Pool:
+        async def get_connection(self) -> Any:
+            raise RedisConnectionError("refused")
+
+    class R(FakeRedis):
+        connection_pool = Pool()
+
+    p = EventPublisher(host="unused", client=R())
+    assert await p.check_link() == "ConnectionError"

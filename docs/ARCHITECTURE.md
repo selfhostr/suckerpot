@@ -15,7 +15,7 @@ All twelve sensors are built and wired in Compose. The web and Synology sensors 
 
 ## Overview
 
-SuckerPot runs as a set of Docker Compose services on one host. Fake services, called sensors, take the attacks. Each attack becomes an event. Events go through Redis streams (one per sensor), are checked, enriched and stored by ingest, and end up in PostgreSQL with TimescaleDB. The API reads the database and serves the dashboard.
+SuckerPot runs as a set of Docker Compose services on one host, or split across two hosts (a core and a sensors host, see [Split node](#split-node-m39)). Fake services, called sensors, take the attacks. Each attack becomes an event. Events go through Redis streams (one per sensor), are checked, enriched and stored by ingest, and end up in PostgreSQL with TimescaleDB. The API reads the database and serves the dashboard.
 
 ```
 Internet
@@ -100,6 +100,9 @@ Each network has a single job. The point of the layout is that a compromised sen
 | `dashboard` | `sp-dashboard` | None. Masquerading off. | `api` only | The published dashboard port. |
 | `hub-uplink` | `sp-hubgate` | Outbound (participant mode, profile `direct`). Inter-container communication off. | `hubproxy` only | The only route out of a participant without a VPN. The host firewall allows TCP 443 to public addresses and DNS to the host's resolvers only. |
 | `hub-proxy` | (project prefix); bridge `sp-hubproxy` | None (`internal: true`) | `hubproxy`, `ingest` (participant overlay) | The allow-list proxy, like `egress-proxy` for `vpn`. |
+| `sensors-link` | `sp-link` | None. Masquerading off, inter-container communication off. | `corelink` only (core of a split node) | The published side of the link relay, on the tunnel address only. |
+| `link-backend` | (project prefix); bridge `sp-linkbk` | None (`internal: true`) | `corelink`, `redis` (core of a split node) | The relay reaches Valkey's TLS port. |
+| `link-uplink` | `sp-linkup` | Outbound, only to the core's tunnel address (host firewall). Inter-container communication off. | `sensorlink` only (sensors host of a split node) | The one route out of a sensors host. |
 
 Every network has a fixed bridge name (`sp-...`, at most 15 characters), so the [host firewall](deployment.md#host-firewall) can match it by name, and none has IPv6 (`enable_ipv6: false`). Every internal network also sets `com.docker.network.bridge.gateway_mode_ipv4: isolated` (Docker Engine 28 or later): the host keeps no address on the bridge, so a compromised sensor, Redis, database or ingest has no host address to connect to. Nothing on an internal network publishes a port. On an older engine this isolation does not apply, and only the host firewall stops these containers from reaching the host. The test overlays (`docker-compose.it.yml`, `docker-compose.participant-it.yml`) drop the fixed names, so a throwaway test project never clashes with a live stack on the same machine.
 
@@ -160,6 +163,22 @@ Participant mode (`./scripts/install.sh --participant`) runs sensors, `db`, `mig
 - **`ingest` keeps no route and no external DNS.** Its egress client points at `hubproxy` instead of `vpn` (`EGRESS_MODE=direct`). The egress gate has a **direct mode** with a host scope: it is open only for the hub and feed hosts, resolved like the network code does (an explicit `NETWORK_HUB_URL` / `NETWORK_FEED_URL` pair, else the shipped defaults; a placeholder or malformed default gives an empty scope, so the gate stays closed). Every other worker sees a closed gate and idles. The collector and analyzer do not run.
 - **`vpn` and `hubproxy` never run together.** A participant who adds a VPN (`./scripts/participant.sh vpn <file>`) moves to profile `egress` and `EGRESS_MODE=vpn`.
 
+### Split node (M39)
+
+A node can run on two hosts joined by a WireGuard tunnel that the operating system manages: a **core** (everything but the sensors) and a **sensors host** (the sensors only). `SUCKERPOT_ROLE` (`all`, `core`, `sensors`) selects an overlay in `COMPOSE_FILE`; the role `all` renders exactly the single-host stack. Design and threat model: [M39](dev/design/m39.md). Operator steps: [Split across two hosts](deployment.md#split-across-two-hosts).
+
+| Host | Overlay | Runs | Changes |
+| --- | --- | --- | --- |
+| Core | `docker-compose.core.yml` | everything but the sensors, plus `corelink` | Every `sensor-*` gets a profile nothing sets. `redis` gets a TLS port (6380, certificate from `scripts/split.sh link-init`, written to its tmpfs) and joins `link-backend`. `corelink` is published on `SENSORS_LINK_BIND:SENSORS_LINK_PORT` only and forwards to `redis:6380`. |
+| Sensors host | `docker-compose.sensors.yml` | the sensors and `sensorlink` | `redis`, `db`, `migrate`, `backup`, `ingest` and `api` get a profile nothing sets. `sensorlink` joins every `sensors-<name>` network with the alias `redis` and forwards to `SENSORS_LINK_HOST:SENSORS_LINK_PORT` over `link-uplink`. Each sensor sets `REDIS_TLS=1`, pins `SENSORS_LINK_CA` and retries on link errors (`EVENTS_RETRY=1`). |
+
+- **The relays** (`python -m hubproxy.relay`, in the `hubproxy` image) forward bytes to one fixed address and port. The client cannot choose the destination, and the bytes are TLS between a sensor and Valkey, so a relay sees no password and no event. A connection idle for 300 s is closed (Valkey's own timeout, for reads and writes), both sides close once one ends, and `sensorlink` takes at most 4 connections per sensor. Neither relay forwards IP packets (`net.ipv4.ip_forward=0`).
+- **Valkey stays internal** on the core: it joins no routed network and publishes no port. Its plain port keeps serving the local services.
+- **The core's host firewall** (`render-firewall.sh --core-link --tunnel-if IF`) accepts from the tunnel only new TCP to the link, in `input` and in `forward`: Docker publishes `corelink` with DNAT, so an `input` rule alone would leave every other published port and the LAN reachable through the core.
+- **The sensors keep no route.** Each one stays on its own internal network; `sensorlink` is the only container on `sp-linkup`, and the host firewall allows from there only new TCP to the core's tunnel address and port.
+- **TLS.** The sensors verify the certificate and the name `redis` against the node's own CA only, in a TLS context built by the publisher (no system certificate store). That CA signed one certificate and its key was thrown away, which pins the core's certificate.
+- **What a sensors host holds.** The passwords of the enabled `sensor-<name>` users and the CA certificate. A compromised sensors host can append to those sensors' own streams, as compromised sensor containers can today, and nothing more: no database, no Valkey admin or ingest password, no other secret of the core.
+
 ### Verifier flow (M32)
 
 1. Two or more eligible nodes report the same download link as a blinded hash.
@@ -216,9 +235,9 @@ Redis runs with the `default` user disabled. Each named user has its own passwor
 | `sensor-sip` | `REDIS_SENSOR_SIP_PASSWORD` | `resetkeys ~events:sip -@all +xadd +hello +auth` | `sensor-sip` |
 | `sensor-synology` | `REDIS_SENSOR_SYNOLOGY_PASSWORD` | `resetkeys ~events:synology -@all +xadd +hello +auth` | `sensor-synology` |
 | `demo` | `REDIS_DEMO_PASSWORD` | `resetkeys ~events:* -@all +xadd +hello +auth` | The demo generator |
-| `ingest` | `REDIS_INGEST_PASSWORD` | `resetkeys ~events:* -@all +xreadgroup +xack +xgroup\|create +xautoclaim +xtrim +hello +auth (~events:parked +xadd)` | `ingest` |
+| `ingest` | `REDIS_INGEST_PASSWORD` | `resetkeys ~events:* -@all +xreadgroup +xack +xgroup\|create +xautoclaim +xtrim +hello +auth +client\|no-evict (~events:parked +xadd)` | `ingest` |
 
-The one extra right of `ingest` is a selector: `XADD` on the single key `events:parked`, the dead-letter stream (at most 500 entries, each reduced to its identifying fields and 2 KB of data, so it cannot fill the broker) for an event the database keeps refusing (it cannot write to any sensor stream). Every sensor user can only `XADD` to its own stream (`~events:<name>`). Ingest checks the `sensor` field of each event against the stream it came from, so a sensor cannot write as another sensor even if its user had wider rights.
+Ingest may also run `CLIENT NO-EVICT` (see `maxmemory-clients` below), and nothing else of `CLIENT`. The other extra right of `ingest` is a selector: `XADD` on the single key `events:parked`, the dead-letter stream (at most 500 entries, each reduced to its identifying fields and 2 KB of data, so it cannot fill the broker) for an event the database keeps refusing (it cannot write to any sensor stream). Every sensor user can only `XADD` to its own stream (`~events:<name>`). Ingest checks the `sensor` field of each event against the stream it came from, so a sensor cannot write as another sensor even if its user had wider rights.
 
 A sensor user can only append to its own stream. It cannot read it, delete it or change its settings. The publisher turns off client info commands so the sensor users do not need `CLIENT SETINFO`. All Redis passwords must be at least 24 characters and pairwise different, or the container refuses to start.
 
@@ -232,13 +251,14 @@ A sensor user can only append to its own stream. It cannot read it, delete it or
 | `proto-max-bulk-len` | 1 MB | Limits one command's payload |
 | `client-query-buffer-limit` | 1 MB | Limits one client's input buffer |
 | `maxclients` | 512 | Bounds connections |
+| `maxmemory-clients` | 50% of `maxmemory` | Bounds the memory of all clients together. Past it, Valkey disconnects the clients that use the most, so a client that pipelines without reading its replies cannot exhaust the container. Ingest marks its connections `CLIENT NO-EVICT` (its one extra right besides the parked stream), so a large batch read never disconnects it. |
 
-Redis is never published on the host. It listens only on the internal networks.
+Redis is never published on the host. It listens only on the internal networks. On the core of a split node it also has a TLS port (6380), reached from the sensors host only through the `corelink` relay (see [Split node](#split-node-m39)).
 
 ## Event flow
 
 1. A sensor (or the demo generator) builds an `Event` and calls `XADD` on its own stream. The stream is capped with `MAXLEN ~ EVENTS_MAXLEN` (default 10,000 entries per stream).
-2. If Redis is unavailable, full or refusing the write, the publisher does not raise. It drops the event, counts it, and logs the error at most once every 30 seconds per error kind. It keeps no unbounded buffer.
+2. If Redis is unavailable, full or refusing the write, the publisher does not raise. It drops the event, counts it, and logs the error at most once every 30 seconds per error kind. It keeps no unbounded buffer. On the sensors host of a split node (`EVENTS_RETRY=1`) a connection error is retried instead, with a backoff from 0.5 s to 15 s, while the sensor's bounded queue (5,000 events, 8 MiB) holds the events behind it; a refusal by Valkey is still dropped.
 3. `ingest` reads all streams (`INGEST_STREAMS`) as one consumer in the group `ingest`, with a single `XREADGROUP` call. It creates the group on each stream if needed.
 4. An entry with a raw `event` field larger than 64 KiB is rejected before JSON parsing. Any other invalid entry is logged, truncated, and acknowledged so it does not block the stream.
 5. **Sensor/stream check.** An event whose `sensor` field differs from the stream suffix (`sensor = rdp` on `events:ssh`) is dropped, counted and acknowledged. A compromised sensor cannot write as another sensor, even if Redis permissions were wrong.

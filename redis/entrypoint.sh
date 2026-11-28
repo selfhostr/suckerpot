@@ -65,7 +65,7 @@ user sensor-smb on #$(h REDIS_SENSOR_SMB_PASSWORD) resetkeys ~events:smb -@all +
 user sensor-sip on #$(h REDIS_SENSOR_SIP_PASSWORD) resetkeys ~events:sip -@all +xadd +hello +auth
 user sensor-synology on #$(h REDIS_SENSOR_SYNOLOGY_PASSWORD) resetkeys ~events:synology -@all +xadd +hello +auth
 user demo on #$(h REDIS_DEMO_PASSWORD) resetkeys ~events:* -@all +xadd +hello +auth
-user ingest on #$(h REDIS_INGEST_PASSWORD) resetkeys ~events:* -@all +xreadgroup +xack +xgroup|create +xautoclaim +xtrim +hello +auth (~events:parked +xadd)
+user ingest on #$(h REDIS_INGEST_PASSWORD) resetkeys ~events:* -@all +xreadgroup +xack +xgroup|create +xautoclaim +xtrim +hello +auth +client|no-evict (~events:parked +xadd)
 ACL
 chmod 0600 "$ACL_FILE"
 
@@ -83,6 +83,34 @@ if [ "$MAXMEMORY_MB" -lt 32 ] || [ "$MAXMEMORY_MB" -gt 4096 ]; then
 fi
 
 set -- "$@" --maxmemory "${MAXMEMORY_MB}mb"
+
+# --- Optional TLS listener for a split node (M39, docs/dev/design/m39.md) ---------
+# Only docker-compose.core.yml passes these three variables (base64 PEM, made by
+# scripts/split.sh link-init). The files go to the tmpfs, mode 0600, never to the image or a
+# volume. The plain port stays for the local services on their internal networks; the TLS port
+# is reached only through the corelink relay. Without the variables nothing changes.
+TLS_CERT_B64=${SENSORS_LINK_TLS_CERT:-}
+TLS_KEY_B64=${SENSORS_LINK_TLS_KEY:-}
+TLS_CA_B64=${SENSORS_LINK_CA:-}
+unset SENSORS_LINK_TLS_CERT SENSORS_LINK_TLS_KEY SENSORS_LINK_CA
+if [ -n "$TLS_CERT_B64$TLS_KEY_B64$TLS_CA_B64" ]; then
+  if [ -z "$TLS_CERT_B64" ] || [ -z "$TLS_KEY_B64" ] || [ -z "$TLS_CA_B64" ]; then
+    echo "FATAL: SENSORS_LINK_TLS_CERT, SENSORS_LINK_TLS_KEY and SENSORS_LINK_CA go together (scripts/split.sh link-init)" >&2
+    exit 1
+  fi
+  for pair in "tls.crt:$TLS_CERT_B64" "tls.key:$TLS_KEY_B64" "ca.crt:$TLS_CA_B64"; do
+    name=${pair%%:*}
+    if ! printf '%s' "${pair#*:}" | base64 -d > "/run/redis/$name" 2> /dev/null || [ ! -s "/run/redis/$name" ]; then
+      echo "FATAL: the TLS material for $name is not valid base64 (scripts/split.sh link-init)" >&2
+      exit 1
+    fi
+    chmod 0600 "/run/redis/$name"
+  done
+  TLS_CERT_B64="" TLS_KEY_B64="" TLS_CA_B64="" pair=""
+  set -- "$@" --tls-port 6380 --tls-cert-file /run/redis/tls.crt --tls-key-file /run/redis/tls.key \
+    --tls-ca-cert-file /run/redis/ca.crt --tls-auth-clients no --tls-protocols "TLSv1.2 TLSv1.3"
+  echo "suckerpot-redis: TLS listener on port 6380 (split node, core role)" >&2
+fi
 
 # --- Start the server, with a safety net for unreadable persisted data ----------
 # The stream is only a buffer in front of the database: losing the few seconds of

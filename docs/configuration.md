@@ -849,6 +849,23 @@ Signed trap packs teach the web sensor new traps between releases. See [Trap pac
 | `TRAP_PACK_KEY` | the shipped default | `ingest`, `sensor-web` | The pack signer's minisign public key, starting with `RW`. Not the feed key and not the hub key. Leave it out to use the key shipped with the release. Empty everywhere: downloaded packs stay off. |
 | `TRAP_PACKS_DISABLED` | empty | `sensor-web` | Pack ids to turn off on this node, comma-separated. Bundled packs too. |
 
+### Split across two hosts (M39) - advanced
+
+A node can run on a core and a sensors host joined by a WireGuard tunnel: see [Split across two hosts](deployment.md#split-across-two-hosts). `scripts/split.sh` writes these settings; none is in `.env.example`. `scripts/check-role.sh` (run by `just up` and `just update`) checks that they agree.
+
+| Variable | Default | Host | Description |
+| --- | --- | --- | --- |
+| `SUCKERPOT_ROLE` | `all` | both | `all`: the whole node on one host, exactly as before. `core`: everything but the sensors. `sensors`: the sensors and the `sensorlink` relay only. Must match `COMPOSE_FILE` |
+| `COMPOSE_FILE` | `docker-compose.yml` | both | The core adds `docker-compose.core.yml` (last), the sensors host uses `docker-compose.yml:docker-compose.sensors.yml`. The low-memory overlay can stay before the core one |
+| `COMPOSE_PROFILES` | `egress` (core) | both | Must be empty on a sensors host (no VPN, `hubproxy` or collector there) |
+| `SENSORS_LINK_BIND` | none, required on the core | core | The core's tunnel address, one IPv4 address. The `corelink` relay is published there only; never `0.0.0.0` or a loopback address |
+| `SENSORS_LINK_PORT` | `6379` | both | The link port on the core's tunnel address. Must differ from `DASHBOARD_PORT` and `ADMIN_SSH_PORT`. The honeypot Redis on a sensors host keeps its own `REDIS_HOST_PORT` |
+| `SENSORS_LINK_HOST` | none, required on a sensors host | sensors | The core's tunnel address (the core's `SENSORS_LINK_BIND`), an IPv4 address. Nothing is resolved |
+| `SENSORS_LINK_CA` | none | both | The link's CA certificate, base64 PEM. The sensors trust only this CA: it signed one certificate (the core's, `DNS:redis`) and its key was never written down |
+| `SENSORS_LINK_TLS_CERT`, `SENSORS_LINK_TLS_KEY` | none | core | Valkey's TLS certificate and key, base64 PEM, written by `split.sh link-init`. Never leave the core |
+
+The sensors overlay also sets, on each sensor, `REDIS_TLS=1`, `REDIS_TLS_CA`, `EVENTS_RETRY=1` (a link error keeps the event and retries, from 0.5 s to 15 s, instead of dropping it) and `EVENTS_SOCKET_TIMEOUT_S=10` (2 by default, from 0.5 to 60). On a single host none of them is set.
+
 ## Data sources and attribution
 
 SuckerPot shows data from third parties. Keep these credits visible if you publish a screenshot or a page that shows the data.

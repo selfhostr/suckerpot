@@ -25,9 +25,25 @@
 #      new TCP connections to port 443 on public addresses, and UDP 53 to the resolvers in
 #      HUBGATE_DNS; its proxy network (sp-hubproxy) cannot talk to the host.
 #   6. No IPv6 is forwarded from any SuckerPot network (the networks have no IPv6).
+#core: #   7. Split node (M39), core: from the tunnel interface (TUNNEL_IF) only new TCP to the link
+#core: #      port is accepted, to the host and through it (Docker publishes the link with DNAT,
+#core: #      so the published port is filtered in "forward", not "input"); everything else new
+#core: #      from the tunnel is dropped, so the sensors host reaches no other published port, no
+#core: #      host service and no LAN address through the core. Nothing but the tunnel may open a
+#core: #      connection to the relay (sp-link), the relay networks never talk to the host and
+#core: #      nothing new leaves sp-link.
+#sensors: #   7. Split node (M39), sensors host: the relay networks never talk to the host, and the
+#sensors: #      relay uplink (sp-linkup) may only open TCP to the core's tunnel address and port
+#sensors: #      (LINK_IP, LINK_PORT).
 #
 # Docker's own rules are left alone. This table only adds drops, at a higher
 # priority than Docker's chains, so it cannot be bypassed by published ports.
+#core: #
+#core: # Split node, core (docs/dev/design/m39.md): lines that start with "#core: " are rendered
+#core: # only with --core-link --tunnel-if IF; a node on one host gets none of them.
+#sensors: #
+#sensors: # Split node, sensors host (docs/dev/design/m39.md): lines that start with "#sensors: "
+#sensors: # are rendered only with --sensors-link IP:PORT; a node on one host gets none of them.
 #podman: #
 #podman: # Podman (docs/dev/design/podman.md). Lines that start with "#podman: " are for Podman
 #podman: # nodes only: the renderer turns them into rules there and removes them on Docker. Filled
@@ -57,6 +73,13 @@ define VPN_ENDPOINT_PORT = CHANGE_ME
 # 127.0.0.53). Loopback upstreams are queried from the host namespace and need no entry.
 # render-firewall.sh fills this in; 127.0.0.1 alone means "no DNS from sp-hubgate".
 define HUBGATE_DNS = { 127.0.0.1 }
+#core: # The WireGuard interface to the sensors host, and SENSORS_LINK_PORT (--core-link
+#core: # --tunnel-if IF [--link-port N]). The relay itself listens on 6379 inside its container.
+#core: define TUNNEL_IF = "wg0"
+#core: define LINK_PORT = 6379
+#sensors: # The core's tunnel address and link port (--sensors-link IP:PORT).
+#sensors: define LINK_IP = 127.0.0.1
+#sensors: define LINK_PORT = 6379
 
 # Idempotent: create (no-op if it exists), delete, then define again.
 add table inet suckerpot_host
@@ -98,6 +121,16 @@ table inet suckerpot_host {
     iifname "sp-hubgate" ct state new ip daddr $HUBGATE_DNS udp dport 53 counter accept
     iifname "sp-hubgate" counter drop
 
+#core:     # (7) Split node (M39): the relay networks never talk to the host, and from the tunnel
+#core:     #     only the link port (the userland proxy answers it on the host when a connection
+#core:     #     comes from the host itself; the DNAT path is in "forward" below).
+#core:     iifname { "sp-link", "sp-linkbk" } counter drop
+#core:     iifname $TUNNEL_IF ct state new tcp dport $LINK_PORT counter accept
+#core:     iifname $TUNNEL_IF ct state new counter drop
+#core:
+#sensors:     # (7) Split node (M39): the relay uplink never talks to the host.
+#sensors:     iifname "sp-linkup" counter drop
+#sensors:
     # (2) No container may reach the protected ports of the host. Matching by
     #     interface (not by address) is independent of the address pool Docker
     #     picks, and it never touches your LAN.
@@ -131,6 +164,20 @@ table inet suckerpot_host {
     iifname "sp-hubgate" ct state new ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.0.0.0/24, 192.0.2.0/24, 192.168.0.0/16, 198.18.0.0/15, 198.51.100.0/24, 203.0.113.0/24, 224.0.0.0/3 } counter drop  # gitleaks:allow (private ranges are the point of this rule)
     iifname "sp-hubgate" ct state new tcp dport 443 counter accept
     iifname "sp-hubgate" counter drop
+#core:
+#core:     # (7) Split node (M39), core. From the tunnel: only the relay's port (after Docker's DNAT
+#core:     #     the destination is the relay container, port 6379), nothing else new, so no other
+#core:     #     published port and no LAN address. To the relay: only from the tunnel. From the
+#core:     #     relay: nothing new.
+#core:     iifname $TUNNEL_IF oifname "sp-link" ct state new tcp dport 6379 counter accept
+#core:     iifname $TUNNEL_IF ct state new counter drop
+#core:     oifname "sp-link" iifname != $TUNNEL_IF ct state new counter drop
+#core:     iifname "sp-link" counter drop
+#sensors:
+#sensors:     # (7) Split node (M39), sensors host: the relay uplink may only open TCP to the core's
+#sensors:     #     tunnel address and port.
+#sensors:     iifname "sp-linkup" ct state new ip daddr $LINK_IP tcp dport $LINK_PORT counter accept
+#sensors:     iifname "sp-linkup" counter drop
   }
 
   # OPTIONAL: rate-limit new SIP flows (udp/5060) before they reach the sensor. The

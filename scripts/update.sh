@@ -147,6 +147,10 @@ mode=$(env_get SUCKERPOT_INSTALL_MODE source)
 case $mode in images | source) ;; *) die "SUCKERPOT_INSTALL_MODE must be images or source" ;; esac
 stack_mode=$(env_get SUCKERPOT_STACK_MODE full)
 case $stack_mode in full | participant) ;; *) die "SUCKERPOT_STACK_MODE must be full or participant" ;; esac
+# Split node (M39): a sensors host has no database, backup service or dashboard.
+role=$(node_role)
+[ "$role" != invalid ] || die "SUCKERPOT_ROLE must be all, core or sensors"
+bash scripts/check-role.sh > /dev/null || die "the node role settings are inconsistent (see above); nothing was changed"
 dport=$(env_get DASHBOARD_PORT 8443)
 bind=$(env_get DASHBOARD_BIND 127.0.0.1)
 [ "$bind" = 0.0.0.0 ] && bind=127.0.0.1
@@ -172,7 +176,8 @@ if [ -n "$dirty" ]; then
   echo "      warning: tracked files have local changes (the compose file comes from git too)" >&2
 fi
 
-backup_health=$(dc ps backup --format '{{.Health}}' 2> /dev/null | head -n 1 || true)
+backup_health=healthy
+[ "$role" = sensors ] || backup_health=$(dc ps backup --format '{{.Health}}' 2> /dev/null | head -n 1 || true)
 if [ "$backup_health" != healthy ]; then
   if [ "$no_backup" = 0 ]; then
     die "the stack is not up or the backup service is not healthy (state: ${backup_health:-none}). Run: just up"
@@ -338,7 +343,11 @@ else
     printf '%s\n' "$notes" | sed 's/^/        /'
   fi
 fi
-confirm "Update now? A database backup is taken first." || { echo "aborted"; exit 1; }
+if [ "$role" = sensors ]; then
+  confirm "Update this sensors host now?" || { echo "aborted"; exit 1; }
+else
+  confirm "Update now? A database backup is taken first." || { echo "aborted"; exit 1; }
+fi
 
 # What the node looks like before anything changes: the update is judged against this.
 # shellcheck source=scripts/lib/stackop.sh
@@ -359,12 +368,15 @@ for ((i = 0; i <= pre_wait / 5; i++)); do
   [ "$i" -lt $((pre_wait / 5)) ] && sleep 5
 done
 health_before=$(printf '%s\n' "$health_before" | awk '$2 == "running" && $3 == "starting" { $3 = "healthy" } { print }')
-alembic_before=$(db_alembic_revision)
+alembic_before=""
+[ "$role" = sensors ] || alembic_before=$(db_alembic_revision)
 
 # ---------------------------------------------------------------- 2. backup
 step 2 "Backing up the database"
 dump=""
-if [ "$no_backup" = 1 ]; then
+if [ "$role" = sensors ]; then
+  echo "      none needed: this sensors host has no database (the core keeps it)"
+elif [ "$no_backup" = 1 ]; then
   echo "      Without a backup there is NO way back for the database."
   printf '      Type "no backup" to continue without one: '
   read -r a || a=""
@@ -490,6 +502,7 @@ fi
 # ---------------------------------------------------------------- 7. start
 step 7 "Restarting (migrations run first)"
 bash scripts/check-ports.sh --dotenv-only
+[ ! -f scripts/check-role.sh ] || bash scripts/check-role.sh > /dev/null || die_release "the node role settings of the new version are refused (scripts/check-role.sh)"
 up_rc=0
 if [ "$mode" = images ]; then
   # In its own session (Ctrl-C never leaves the stack half recreated), after removing what an
@@ -502,13 +515,16 @@ if [ "$up_rc" -ne 0 ]; then
   # `up --wait` also fails for a service that was already unhealthy. Go on only when the
   # migrations ran and finished cleanly; the health check below then judges each service.
   migrate_state=$(dc ps -a migrate --format '{{.State}} {{.ExitCode}}' 2> /dev/null | tr -d '\r' | head -n 1 || true)
-  [ "$migrate_state" = "exited 0" ] || die_release "docker compose up failed and the migrations did not finish cleanly (exit $up_rc)"
+  [ "$role" = sensors ] || [ "$migrate_state" = "exited 0" ] || die_release "docker compose up failed and the migrations did not finish cleanly (exit $up_rc)"
   echo "      warning: docker compose up reported an unhealthy service (exit $up_rc); judging each service below" >&2
 fi
 
 # ---------------------------------------------------------------- 8. health
 step 8 "Checking health"
-if [ "$stack_mode" = participant ]; then
+if [ "$role" = sensors ]; then
+  # A sensors host: no dashboard, no ingest. The relay reports the version.
+  health_service=sensorlink
+elif [ "$stack_mode" = participant ]; then
   # No dashboard in this mode: the version check is on ingest, and the network client must answer.
   health_service=ingest
 else
@@ -563,7 +579,7 @@ running=$(dc exec -T "$health_service" printenv SUCKERPOT_RUNNING_VERSION 2> /de
 if [ "$running" != "$expected" ]; then
   die_release "the $health_service reports version '${running:-unknown}' but '$expected' was expected"
 fi
-if [ "$stack_mode" = participant ]; then
+if [ "$stack_mode" = participant ] && [ "$role" != sensors ]; then
   dc exec -T ingest python -m ingest.network.cli status --json > /dev/null 2>&1 \
     || release_or_warn ingest "the network client of ingest does not answer (ingest.network.cli status)"
 fi

@@ -32,6 +32,8 @@ COPIED = [
     "scripts/restore-db.sh",
     "scripts/verify-images.sh",
     "scripts/compose-fresh.sh",
+    "scripts/check-role.sh",
+    "scripts/split.sh",
     "scripts/lib/env.sh",
     "scripts/lib/engine.sh",
     "scripts/lib/firewall.sh",
@@ -48,6 +50,8 @@ COPIED = [
     "netproto/suckerpot_netproto/data/pseudonym_words.txt",
     ".env.example",
     "docker-compose.yml",
+    "docker-compose.core.yml",
+    "docker-compose.sensors.yml",
 ]
 
 DOCKER_SHIM = r"""#!/bin/sh
@@ -94,6 +98,10 @@ case "$*" in
   "compose exec -T backup sh -c"*) echo "/backups/suckerpot-preupdate-20261101T020000Z.dump" ;;
   "compose exec -T api printenv SUCKERPOT_RUNNING_VERSION") echo "${SHIM_RUNNING_VERSION:-}" ;;
   "compose exec -T ingest printenv SUCKERPOT_RUNNING_VERSION") echo "${SHIM_INGEST_VERSION:-}" ;;
+  "compose exec -T sensorlink printenv SUCKERPOT_RUNNING_VERSION") echo "${SHIM_RUNNING_VERSION:-}" ;;
+  "compose exec -T sensorlink python -m hubproxy.relay --probe") exit "${SHIM_LINK_RC:-0}" ;;
+  "compose exec -T sensor-"*" python -m suckerpot_common.linkcheck")
+    echo "${SHIM_LINKCHECK:-ok}"; [ "${SHIM_LINKCHECK:-ok}" = ok ]; exit $? ;;
   "compose up"*)
     touch "$SHIM_DIR/upped"
     echo "ENV_AT_UP SUCKERPOT_VERSION=${SUCKERPOT_VERSION:-unset} DASHBOARD_PORT=${DASHBOARD_PORT:-unset} SENSOR_WEB=${SENSOR_WEB:-unset}" >> "$SHIM_LOG"

@@ -98,10 +98,23 @@ logs *svc: _need-project
 ps: _need-project
     . scripts/lib/engine.sh; dc ps
 
-# Check the port layout (see scripts/check-ports.sh).
+# Check the port layout (see scripts/check-ports.sh) and the node role (scripts/check-role.sh).
 ports:
     scripts/check-ports.sh
     scripts/check-vpn-env.sh
+    scripts/check-role.sh
+
+# Split the node across two hosts (M39): just split role core --bind IP | link-init | export FILE | import FILE | show
+split *args:
+    bash scripts/split.sh "$@"
+
+# Refuses on the sensors host of a split node: it has no database (the core keeps it).
+_has-db:
+    #!/usr/bin/env bash
+    if [ "${SUCKERPOT_ROLE:-all}" = sensors ]; then
+      echo "This is the sensors host of a split node: the database and its backups live on the core. Run this there." >&2
+      exit 1
+    fi
 
 # Broker image against Redis 8 volumes and damaged data (throwaway sp-brokertest-* resources).
 broker-test:
@@ -192,19 +205,19 @@ telnet-test:
     scripts/telnet-test.sh
 
 # Dump the database now into the suckerpot_backups volume (the backup service also does it daily, 7 kept).
-backup: _need-project
+backup: _need-project _has-db
     . scripts/lib/engine.sh; dc exec -T backup /bin/sh /backup-service.sh now
 
 # Dump the database into the host folder ./backups (BACKUP_DIR, BACKUP_KEEP): see scripts/backup-db.sh.
-backup-host: _need-project
+backup-host: _need-project _has-db
     bash scripts/backup-db.sh
 
 # List the dumps in the suckerpot_backups volume.
-backups: _need-project
+backups: _need-project _has-db
     . scripts/lib/engine.sh; dc exec -T backup ls -lh /backups
 
 # Restore a dump, replacing the whole database (asks for confirmation): just restore latest | FILE | volume:NAME
-restore file: _need-project
+restore file: _need-project _has-db
     bash scripts/restore-db.sh "$@"
 
 # End-to-end proof that a dump of the backup service restores cleanly and a damaged one changes nothing. Throwaway compose project, never the live stack.
@@ -316,12 +329,14 @@ version:
     echo "mode:     ${SUCKERPOT_INSTALL_MODE:-source}"
     [ "${SUCKERPOT_INSTALL_MODE:-source}" = images ] && echo "image:    ${SUCKERPOT_VERSION:-unset}"
     if [ -n "${COMPOSE_PROJECT_NAME:-}" ]; then
-      echo "running:  $(dc exec -T api printenv SUCKERPOT_RUNNING_VERSION 2>/dev/null | tr -d '\r' || true)"
+      svc=api
+      [ "${SUCKERPOT_ROLE:-all}" != sensors ] || svc=sensorlink
+      echo "running:  $(dc exec -T "$svc" printenv SUCKERPOT_RUNNING_VERSION 2>/dev/null | tr -d '\r' || true)"
     fi
     exit 0
 
 # Open a psql shell in the database container.
-psql: _need-project
+psql: _need-project _has-db
     . scripts/lib/engine.sh; dc exec db sh -c 'PGPASSWORD="$POSTGRES_PASSWORD" exec psql -U "$POSTGRES_USER" -d "$POSTGRES_DB"'
 
 # Lint every Python package (ruff check + format check).

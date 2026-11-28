@@ -253,10 +253,28 @@ update_mark_finished() {
   sed 's/"completed": false,/"completed": true,/' "$f" > "$tmp" && chmod 600 "$tmp" && mv "$tmp" "$f" || rm -f "$tmp"
 }
 
-# running_version: the version the ingest container reports (SUCKERPOT_RUNNING_VERSION), or nothing.
+# ----------------------------------------------------------------------- split node (M39)
+# SUCKERPOT_ROLE: all (default, one host), core or sensors (docs/dev/design/m39.md).
+# node_role prints the role of ${ENV_FILE:-.env}; an unknown value prints "invalid".
+node_role() {
+  local r
+  r=$(env_get SUCKERPOT_ROLE all)
+  case $r in all | core | sensors) printf '%s' "$r" ;; *) printf invalid ;; esac
+}
+# role_overlay ROLE: the compose overlay of a role (nothing for all).
+role_overlay() {
+  case $1 in core) printf docker-compose.core.yml ;; sensors) printf docker-compose.sensors.yml ;; esac
+}
+# role_version_service: the container that reports the running version on this host.
+role_version_service() {
+  if [ "$(node_role)" = sensors ]; then printf sensorlink; else printf ingest; fi
+}
+
+# running_version: the version the ingest container (sensorlink on a sensors host) reports
+# (SUCKERPOT_RUNNING_VERSION), or nothing.
 running_version() {
   local v
-  v=$(dc exec -T ingest printenv SUCKERPOT_RUNNING_VERSION 2> /dev/null | tr -d '\r' | head -n 1 || true)
+  v=$(dc exec -T "$(role_version_service)" printenv SUCKERPOT_RUNNING_VERSION 2> /dev/null | tr -d '\r' | head -n 1 || true)
   [[ $v =~ ^[A-Za-z0-9._+-]{1,64}$ ]] && printf '%s' "$v"
   return 0
 }

@@ -1,0 +1,117 @@
+# Split node, core role (M39, docs/dev/design/m39.md). Structural changes only.
+#
+# The core runs everything but the sensors: Valkey, the database, ingest, the workers, the API and
+# dashboard, the backup service and the VPN. The sensors run on another host and reach Valkey
+# through a WireGuard tunnel that the operating system manages. scripts/split.sh writes:
+#
+#   SUCKERPOT_ROLE=core
+#   COMPOSE_FILE=docker-compose.yml[:docker-compose.lowmem.yml]:docker-compose.core.yml
+#   SENSORS_LINK_BIND=<the core's tunnel address>   SENSORS_LINK_PORT=6379 (default)
+#   SENSORS_LINK_TLS_CERT / SENSORS_LINK_TLS_KEY / SENSORS_LINK_CA   (scripts/split.sh link-init)
+#
+# Valkey stays on internal networks only. Its TLS port (6380) is reached through `corelink`, a
+# fixed-destination TCP relay that never sees clear text, published on the tunnel address only.
+# scripts/guardrails/tests/test_split.py fails if this file changes anything else.
+services:
+  sensor-ssh:
+    profiles: [remote-sensors]
+  sensor-rdp:
+    profiles: [remote-sensors]
+  sensor-telnet:
+    profiles: [remote-sensors]
+  sensor-web:
+    profiles: [remote-sensors]
+  sensor-redis:
+    profiles: [remote-sensors]
+  sensor-docker:
+    profiles: [remote-sensors]
+  sensor-mysql:
+    profiles: [remote-sensors]
+  sensor-mssql:
+    profiles: [remote-sensors]
+  sensor-adb:
+    profiles: [remote-sensors]
+  sensor-smb:
+    profiles: [remote-sensors]
+  sensor-sip:
+    profiles: [remote-sensors]
+  sensor-synology:
+    profiles: [remote-sensors]
+
+  # The TLS listener (redis/entrypoint.sh writes the files to its tmpfs, mode 0600).
+  redis:
+    environment:
+      SENSORS_LINK_TLS_CERT: ${SENSORS_LINK_TLS_CERT:?SENSORS_LINK_TLS_CERT must be set in .env (scripts/split.sh link-init)}
+      SENSORS_LINK_TLS_KEY: ${SENSORS_LINK_TLS_KEY:?SENSORS_LINK_TLS_KEY must be set in .env (scripts/split.sh link-init)}
+      SENSORS_LINK_CA: ${SENSORS_LINK_CA:?SENSORS_LINK_CA must be set in .env (scripts/split.sh link-init)}
+    networks: [link-backend]
+
+  # Tunnel address -> redis:6380 (TLS). Bytes only: it never reads what it carries.
+  corelink:
+    image: ${SUCKERPOT_IMAGE_PREFIX:-local/${COMPOSE_PROJECT_NAME:-unset}}-hubproxy:${SUCKERPOT_VERSION:-dev}
+    build:
+      context: .
+      dockerfile: hubproxy/Dockerfile
+      args:
+        VERSION: ${SUCKERPOT_BUILD_VERSION:-dev}
+        BUILD_KIND: source
+        COMMIT: ${SUCKERPOT_BUILD_COMMIT:-unknown}
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    user: "10001:10001"
+    command: ["python", "-m", "hubproxy.relay"]
+    environment:
+      RELAY_TARGET_HOST: redis
+      RELAY_TARGET_PORT: "6380"
+      RELAY_LISTEN_PORT: "6379"
+      RELAY_MAX_CONNS: "64"
+    # Only on the tunnel address: SENSORS_LINK_BIND is one IPv4 address, never 0.0.0.0
+    # (scripts/check-role.sh).
+    ports:
+      - "${SENSORS_LINK_BIND:?SENSORS_LINK_BIND must be set in .env (the tunnel address of the core)}:${SENSORS_LINK_PORT:-6379}:6379"
+    # Docker's embedded resolver still resolves "redis"; outside names fail.
+    dns: ["127.0.0.1"]
+    networks: [sensors-link, link-backend]
+    # A relay never routes packets for anyone.
+    sysctls:
+      net.ipv4.ip_forward: "0"
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=1m
+    mem_limit: 48m
+    memswap_limit: 48m
+    cpus: 0.25
+    pids_limit: 32
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-m", "hubproxy.relay", "--health"]
+      interval: 30s
+      timeout: 30s
+      retries: 3
+      start_period: 60s
+    depends_on:
+      redis:
+        condition: service_healthy
+
+networks:
+  # The published side of corelink: inbound from the tunnel only. Masquerading and
+  # inter-container traffic off, like sp-ingress; the host firewall drops anything new from it.
+  sensors-link:
+    name: sp-link
+    enable_ipv6: false
+    driver_opts:
+      com.docker.network.bridge.name: sp-link
+      com.docker.network.bridge.enable_ip_masquerade: "false"
+      com.docker.network.bridge.enable_icc: "false"
+  # corelink <-> redis. Internal.
+  link-backend:
+    internal: true
+    enable_ipv6: false
+    driver_opts:
+      com.docker.network.bridge.name: sp-linkbk
+      com.docker.network.bridge.gateway_mode_ipv4: isolated
