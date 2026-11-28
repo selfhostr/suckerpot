@@ -446,6 +446,15 @@ Newest entries at the bottom. One entry per milestone or significant step: date,
 - The participant installer asks its questions first (consent, node name, country checked against a local GeoIP database only), then runs alone with a progress bar and a log.
 - The ingest image gets `python -m ingest.network.cli update`, used by `participant.sh set-name` and `set-country`. No API change, no database change and no migration.
 
+## 2026-11-28: v0.16.1 (split node and hub fallback follow-ups)
+
+- Three pull requests since v0.16.0 (#212, #213, #214). The details are in `CHANGELOG.md`.
+- Split node: each host verifies and pulls only its own images and refuses an unverified project image; egress-check and the Proxmox firewall know the roles (strict policies, every address of the other VM); the core's verified trap packs can be carried to the sensors host.
+- Hub fallback: the node keeps its epoch fence across restarts, bound to the key that signed it, with an owner reset command; status and dashboard show the hub in use; `hub-admin node list --versions`.
+- Form queue: Today counts providers like the queue cards, a reply to a kit counts for every report submitted in it, help text in every locale.
+- All three went through a security review before merge.
+- Migrations: 0043 (`network_hub_epochs`) and 0044 (`abuse_reports.form_kit`) on the node.
+
 ## 2026-11-28: v0.16.0 (split node, hub fallback, form fill helper)
 
 - Five pull requests since v0.15.2 (#205, #206, #209, #210, and this release). The details are in `CHANGELOG.md`.
