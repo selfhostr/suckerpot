@@ -174,9 +174,9 @@ def _keys(n: int) -> tuple[list[bytes], list[str]]:
 
 
 def test_parse_key_set() -> None:
-    _, keys = _keys(3)
+    _, keys = _keys(4)  # M40: primary and standby hub, each with a rollover key
     assert sign.parse_key_set(keys[0]) == (keys[0],)
-    assert sign.parse_key_set(f" {keys[0]} , {keys[1]},{keys[2]}") == tuple(keys)
+    assert sign.parse_key_set(f" {keys[0]} , {keys[1]},{keys[2]},{keys[3]}") == tuple(keys)
     for bad in (
         "",
         ",",
@@ -220,11 +220,12 @@ def test_answer_checks_stay_bound_to_the_request() -> None:
 
 
 def test_key_set_size_and_garbage_keys_fail_closed() -> None:
-    privs, keys = _keys(4)
+    privs, keys = _keys(5)
     binding = sign.RequestBinding.unsigned("GET", "/v1/info", "n" * 22)
     sig = sign.sign_response(privs[0], binding, 200, b"")
     assert not sign.verify_response_any([], [sig], binding, 200, b"")
-    assert not sign.verify_response_any(keys, [sig], binding, 200, b"")  # 4 keys
+    assert not sign.verify_response_any(keys, [sig], binding, 200, b"")  # 5 keys
+    assert sign.verify_response_any(keys[:4], [sig], binding, 200, b"")  # 4 (M40)
     assert sign.verify_response_any(["garbage", keys[0]], [sig], binding, 200, b"")
     assert not sign.verify_response_any(["<HUB_PUBLIC_KEY>"], [sig], binding, 200, b"")
     with pytest.raises(ProtoError) as err:
@@ -332,6 +333,135 @@ def test_trap_pack_key_is_optional_and_checked() -> None:
     committed = defaults.load().trap_key
     assert committed == "" or minisign.parse_public_key(committed)
     assert defaults.effective({"TRAP_PACK_KEY": FEED_PUBLIC}, "TRAP_PACK_KEY") == FEED_PUBLIC
+
+
+def _standby(**over: str) -> str:
+    """A defaults file with a standby hub (M40)."""
+    _, keys = _keys(1)
+    values = {
+        "NETWORK_HUB_STANDBY_URL": "https://hub2.example.net",
+        "NETWORK_HUB_STANDBY_KEY": keys[0],
+        "NETWORK_FEED_STANDBY_URL": "https://feeds2.example.net/v1",
+        "NETWORK_FEED_STANDBY_KEY": OTHER_FEED_PUBLIC,
+    }
+    values.update(over)
+    return _file(**values)
+
+
+OTHER_FEED_PUBLIC = minisign.generate_keypair().public.encoded
+
+
+def test_standby_is_optional_and_never_a_placeholder_release() -> None:
+    """M40: the standby lines may be absent, empty or placeholders; none makes the release a
+    placeholder release, and none adds a hub."""
+    for over in (
+        {},
+        {"NETWORK_HUB_STANDBY_URL": "", "NETWORK_HUB_STANDBY_KEY": ""},
+        {"NETWORK_HUB_STANDBY_URL": "<STANDBY_HUB_URL>", "NETWORK_HUB_STANDBY_KEY": "<K>"},
+        {"NETWORK_FEED_STANDBY_URL": "<STANDBY_FEED_URL>", "NETWORK_FEED_STANDBY_KEY": "<K>"},
+    ):
+        d = defaults.from_text(_file(**over))
+        assert d.placeholders() == () and d.hub_standby is None and d.feed_standby is None
+    committed = defaults.load()
+    assert "NETWORK_HUB_STANDBY_URL" not in committed.placeholders()
+
+
+def test_standby_values_are_checked() -> None:
+    d = defaults.from_text(_standby())
+    assert d.hub_standby is not None and d.hub_standby[0] == "https://hub2.example.net"
+    assert d.feed_standby is not None
+    for over in (
+        {"NETWORK_HUB_STANDBY_KEY": "<STANDBY_HUB_KEY>"},  # half set
+        {"NETWORK_HUB_STANDBY_URL": "http://hub2.example.net"},
+        {"NETWORK_HUB_STANDBY_URL": "https://hub.example.org"},  # the primary's host
+        {"NETWORK_HUB_STANDBY_KEY": "notakey"},
+        {"NETWORK_FEED_STANDBY_KEY": "notakey"},
+        {"NETWORK_FEED_STANDBY_URL": "https://feeds2.example.net/v1?x=1"},
+    ):
+        with pytest.raises(defaults.DefaultsError):
+            defaults.from_text(_standby(**over))
+
+
+def test_effective_pair_appends_the_standby(monkeypatch: pytest.MonkeyPatch) -> None:
+    text = _standby()
+    monkeypatch.setattr(defaults, "load", lambda: defaults.from_text(text))
+    d = defaults.from_text(text)
+    url, key = defaults.effective_pair({}, "NETWORK_HUB_URL", "NETWORK_HUB_KEY")
+    assert url == "https://hub.example.org,https://hub2.example.net"
+    assert key == f"{d.hub_key},{d.hub_standby_key}"
+    assert len(sign.parse_key_set(key)) == 3
+    furl, fkey = defaults.effective_pair({}, "NETWORK_FEED_URL", "NETWORK_FEED_KEY")
+    assert furl.split(",")[1] == "https://feeds2.example.net/v1"
+    assert len(defaults.check_feed_keys(fkey)) == 2
+    # The operator's own pair never mixes with a default standby.
+    own = {"NETWORK_HUB_URL": "https://mine.example.com", "NETWORK_HUB_KEY": d.hub_standby_key}
+    assert defaults.effective_pair(own, "NETWORK_HUB_URL", "NETWORK_HUB_KEY") == (
+        "https://mine.example.com",
+        d.hub_standby_key,
+    )
+    # The direct-mode scope names every hub and feed host.
+    scope = defaults.scope_env({})
+    assert scope["NETWORK_HUB_URL"] == "https://hub.example.org,https://hub2.example.net"
+    assert defaults.effective({}, "NETWORK_HUB_URL") == "https://hub.example.org"
+
+
+def test_url_lists() -> None:
+    assert defaults.check_url_list(
+        "https://a.example.org/, https://b.example.org", allow_path=False
+    ) == ("https://a.example.org", "https://b.example.org")
+    for bad in (
+        "https://a.example.org,https://a.example.org",
+        "https://a.example.org,",
+        "https://a.example.org,https://b.example.org,https://c.example.org,https://d.example.org",
+    ):
+        with pytest.raises(defaults.DefaultsError):
+            defaults.check_url_list(bad, allow_path=False)
+    assert defaults.first_url("https://a.example.org,https://b.example.org") == (
+        "https://a.example.org"
+    )
+
+
+def test_info_role_fields_are_optional() -> None:
+    from suckerpot_netproto import models
+
+    base = {
+        "protocols": ["spn/1"],
+        "hub_key": _keys(1)[1][0],
+        "pow": {"algorithm": "sha256-leading-zero-bits", "difficulty": 20},
+        "limits": dict.fromkeys(
+            (
+                "max_observations_bytes",
+                "max_body_bytes",
+                "max_sources",
+                "max_payloads",
+                "max_c2",
+                "max_files",
+                "max_reveals",
+                "max_rechecks",
+            ),
+            1,
+        ),
+        "thresholds": {"min_nodes": 5, "min_age_days": 14},
+        "today": "2026-11-28",
+    }
+    assert models.InfoResponse.model_validate(base).role is None
+    info = models.InfoResponse.model_validate({**base, "role": "standby", "epoch": 3})
+    assert info.role == "standby" and info.epoch == 3
+    with pytest.raises(ValueError):
+        models.InfoResponse.model_validate({**base, "role": "leader"})
+
+
+def test_software_version() -> None:
+    from suckerpot_netproto import enums
+
+    assert enums.software_version("v0.16.0") == "0.16.0"
+    assert enums.software_version("0.16.0-rc.1") == "0.16.0-rc.1"
+    assert enums.software_version(" 0.16.0 ") == "0.16.0"
+    for bad in (
+        None, "", "dev", "0.16", "0.16.0;x", "0.16.0-" + "a" * 30, "abc1234", "0.16.0/x",
+        "\u0660.16.0", "0.\u0661\u0666.0",  # Arabic-Indic digits: not ASCII
+    ):  # fmt: skip
+        assert enums.software_version(bad) is None
 
 
 def test_parse_is_strict() -> None:

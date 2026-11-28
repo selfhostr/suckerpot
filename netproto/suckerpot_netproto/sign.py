@@ -32,7 +32,8 @@ H_NONCE = "X-SPN-Nonce"
 H_SIGNATURE = "X-SPN-Signature"
 H_HUB_SIGNATURE = "X-SPN-Hub-Signature"
 H_HUB_SIGNATURE_ALT = "X-SPN-Hub-Signature-Alt"
-MAX_PINNED_KEYS = 3
+# Primary hub key, its rollover key, and the same two for a standby hub (M32 6.4, M40).
+MAX_PINNED_KEYS = 4
 
 _B64U = re.compile(r"^[A-Za-z0-9_-]*$")
 
@@ -233,7 +234,7 @@ def require_response(
 
 
 def parse_key_set(text: str) -> tuple[str, ...]:
-    """Parse a pinned key set: 1 to 3 distinct comma-separated ``node_key`` texts (design M32 6.4).
+    """Parse a pinned key set: 1 to 4 distinct comma-separated ``node_key`` texts (design M32 6.4).
 
     Whitespace around entries is ignored. Raises ValueError on an empty set, an empty entry, a
     duplicate, a malformed key or more than ``MAX_PINNED_KEYS`` keys. Placeholders are malformed.

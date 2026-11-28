@@ -79,7 +79,7 @@ if [ "$profiles" = direct ]; then
       esac
     done
     IFS=$old_ifs
-    [ "$count" -le 3 ] || err "HUBPROXY_ALLOW has more than 3 entries"
+    [ "$count" -le 4 ] || err "HUBPROXY_ALLOW has more than 4 entries"
   fi
 else
   case $proxy in "" | http://vpn:8888) ;; *) err "EGRESS_PROXY_URL must be http://vpn:8888 with a VPN" ;; esac

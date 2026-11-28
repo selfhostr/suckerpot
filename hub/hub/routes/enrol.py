@@ -13,7 +13,14 @@ from starlette.responses import Response
 from suckerpot_netproto import ProtoError, models, pow, sign
 
 from .. import dormant, pseudonym
-from ..auth import MAX_BODY_DEFAULT, authenticate_new_key, bind_unsigned, read_body, reply
+from ..auth import (
+    MAX_BODY_DEFAULT,
+    authenticate_new_key,
+    bind_unsigned,
+    read_body,
+    refuse_on_standby,
+    reply,
+)
 from ..context import AppContext, get_ctx
 from ..models import EnrolChallenge, Node
 
@@ -58,6 +65,7 @@ async def challenge(request: Request) -> Response:
     )
     if wait:
         raise ProtoError("rate_limited", str(wait))
+    await refuse_on_standby(ctx)  # M40: a standby enrols nobody
     req = models.parse_body(models.ChallengeRequest, body)
     pubkey = sign.parse_node_key(req.node_key)
     now = ctx.now()

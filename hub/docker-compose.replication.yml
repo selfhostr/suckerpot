@@ -1,0 +1,68 @@
+# Streaming replication between the primary hub and a standby hub (design M40, hub/README.md
+# "Standby hub"). Use it on BOTH hubs, on top of the base file (and the tunnel overlay if used):
+#
+#   docker compose -f docker-compose.yml -f docker-compose.replication.yml up -d
+#
+# The link between the two hosts is a WireGuard tunnel run by the operating systems. This overlay
+# only knows the tunnel address of this host (HUB_REPL_BIND): PostgreSQL is published there and
+# nowhere else, and the pg_hba file admits the replication user from the peer's tunnel address
+# only, and the hub's services from the hub-internal subnet only. hub-db gets one more network,
+# hub-repl (a plain bridge), so that a standby can reach the primary; limit that route to the peer
+# in the DOCKER-USER chain of the host firewall (README: published ports are DNAT-ed, so INPUT
+# rules never see them).
+#
+# The command repeats every logging setting of the base file (a test keeps them identical) and
+# adds the replication ones. wal_log_hints keeps pg_rewind possible for a failback.
+
+services:
+  hub-db:
+    networks: [hub-internal, hub-repl]
+    ports:
+      - "${HUB_REPL_BIND:?HUB_REPL_BIND must be the WireGuard address of this host}:${HUB_REPL_PORT:-5432}:5432"
+    command:
+      - postgres
+      - -c
+      - log_connections=off
+      - -c
+      - log_disconnections=off
+      - -c
+      - log_statement=none
+      - -c
+      - log_min_duration_statement=-1
+      - -c
+      - log_hostname=off
+      - -c
+      - log_min_error_statement=panic
+      - -c
+      - log_error_verbosity=terse
+      - -c
+      - hba_file=/etc/hub/pg_hba.conf
+      - -c
+      - wal_level=replica
+      - -c
+      - max_wal_senders=4
+      - -c
+      - max_replication_slots=4
+      - -c
+      - max_slot_wal_keep_size=${HUB_REPL_MAX_WAL:-8GB}
+      - -c
+      - hot_standby=on
+      - -c
+      - hot_standby_feedback=on
+      - -c
+      - wal_log_hints=on
+    volumes:
+      - ${HUB_PG_HBA_FILE:-./pg/pg_hba.conf}:/etc/hub/pg_hba.conf:ro
+
+networks:
+  # A fixed subnet, so that pg_hba.conf can name the hub's own services exactly (samenet would
+  # also match hub-repl). Docker cannot change the subnet of an existing network: the first time,
+  # run `docker compose ... down` before `up` (the volumes are external, the data stays).
+  hub-internal:
+    ipam:
+      config:
+        - subnet: ${HUB_INTERNAL_SUBNET:-198.18.78.0/24}
+  # The route to the peer hub's tunnel address. It is a plain bridge (a standby must reach the
+  # primary), so hub-db has a route out: limit it in the DOCKER-USER chain (hub/README.md).
+  hub-repl:
+    driver: bridge

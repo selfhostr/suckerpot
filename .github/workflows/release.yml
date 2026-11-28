@@ -14,7 +14,8 @@ name: Release
 # hash, release time, the SHA-256 of the node bundle) is attached to the GitHub release, with the
 # node bundle itself (scripts/make-bundle.sh) and scripts/get.sh, which installs a node from it.
 # The automatic updater trusts only that manifest.
-# A release is REFUSED while config/network-defaults.env still holds a <PLACEHOLDER> key, and
+# A release is REFUSED while config/network-defaults.env still holds a <PLACEHOLDER> key (the
+# optional NETWORK_*_STANDBY_* lines excepted), and
 # while the tagged commit is not on main (scripts/check-release-ref.sh, the first job).
 # Every job that can write to the registry, sign or publish runs in the GitHub environment
 # "release": configure required reviewers and a tag deployment rule there (docs/updates.md).
@@ -86,7 +87,9 @@ jobs:
           file=config/network-defaults.env
           packaged=netproto/suckerpot_netproto/data/network_defaults.env
           test -f "$file"
-          if grep -q '<HUB_PUBLIC_KEY>\|<FEED_PUBLIC_KEY>' "$file" || grep -Eq '^[A-Z_]+=<[A-Z_]+>' "$file"; then
+          # The optional standby lines (M40, NETWORK_*_STANDBY_*) may keep a placeholder.
+          required=$(grep -Ev '^NETWORK_(HUB|FEED)_STANDBY_(URL|KEY)=' "$file")
+          if printf '%s\n' "$required" | grep -q '<HUB_PUBLIC_KEY>\|<FEED_PUBLIC_KEY>' || printf '%s\n' "$required" | grep -Eq '^[A-Z_]+=<[A-Z_]+>'; then
             if [ "$EVENT" = push ]; then
               echo "config/network-defaults.env still holds a placeholder key: refusing to release." >&2
               exit 1
@@ -94,6 +97,17 @@ jobs:
             echo "::warning::config/network-defaults.env still holds a placeholder key (a release would be refused)"
           fi
           if [ -f "$packaged" ]; then cmp "$file" "$packaged"; fi
+      - name: Validate the network defaults with the parser nodes use
+        # M40: a malformed value or a half-set standby (URL without key) must not ship. The same
+        # strict parser the nodes run (suckerpot_netproto.defaults.from_text), in the pinned uv
+        # image of the justfile, on a read-only checkout.
+        run: |
+          set -eu
+          docker run --rm -v "$PWD:/work:ro" -w /work/netproto \
+            -e HOME=/tmp -e UV_CACHE_DIR=/tmp/uv -e UV_PROJECT_ENVIRONMENT=/tmp/venv \
+            ghcr.io/astral-sh/uv:0.13.7-python3.15-trixie-slim \
+            uv run --frozen --no-dev python -c \
+            'import pathlib; from suckerpot_netproto import defaults; defaults.from_text(pathlib.Path("/work/config/network-defaults.env").read_text("utf-8")); print("network defaults: valid")'
       - name: Work out the version and whether to publish
         id: v
         env:

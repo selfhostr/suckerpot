@@ -1,11 +1,15 @@
-"""GET /v1/info (unsigned)."""
+"""GET /v1/info (unsigned).
+
+M40: ``GET /v1/info?role=1`` adds ``role`` (active or standby) and ``epoch`` to the signed answer.
+Without the query the answer stays exactly as before, because older nodes refuse unknown fields.
+"""
 
 from __future__ import annotations
 
 from fastapi import APIRouter, Request
 from starlette.responses import Response
 from suckerpot_netproto import ProtoError, models
-from suckerpot_netproto.enums import PROTOCOL
+from suckerpot_netproto.enums import INFO_ROLE_QUERY, PROTOCOL
 
 from ..auth import MAX_BODY_DEFAULT, MAX_BODY_OBSERVATIONS, bind_unsigned, reply
 from ..context import get_ctx
@@ -18,7 +22,9 @@ router = APIRouter()
 async def info(request: Request) -> Response:
     ctx = get_ctx(request)
     bind_unsigned(request)
-    wait = ctx.address_limiter.check_unsigned(request)
+    probe = request.url.query == INFO_ROLE_QUERY
+    limiter = ctx.address_limiter
+    wait = limiter.check_role_probe(request) if probe else limiter.check_unsigned(request)
     if wait:
         raise ProtoError("rate_limited", str(wait))
     difficulty = current_difficulty(ctx, request)
@@ -40,4 +46,9 @@ async def info(request: Request) -> Response:
         thresholds=models.Thresholds(min_nodes=s.min_nodes, min_age_days=s.node_min_age_days),
         today=ctx.today().isoformat(),
     )
-    return reply(request, ctx, 200, body.model_dump(mode="json"))
+    payload = body.model_dump(mode="json", exclude={"role", "epoch"})
+    if probe:
+        async with ctx.sessionmaker() as session:
+            state = await ctx.role_state(session)
+        payload.update(role=state.role, epoch=state.epoch)
+    return reply(request, ctx, 200, payload)

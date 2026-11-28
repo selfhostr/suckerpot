@@ -8,6 +8,10 @@ submissions (same three steps) when a mode and an Auth-Key are set.
 The trap pack relay (design M37) runs beside the cycle on its own 10 minute cadence when
 ``HUB_TRAP_PACK_KEY`` is set.
 A failing step is logged by type only and never stops the others.
+
+M40: on a standby hub (a replica, or ``HUB_ROLE=standby``) the worker runs no step at all, relays
+nothing and sends no mail. It looks at the role every 30 seconds and starts a normal cycle as soon
+as ``hub-admin promote`` made the hub active.
 """
 
 from __future__ import annotations
@@ -31,6 +35,7 @@ from . import (
     observatory,
     reputation,
     retention,
+    standby,
     stats,
     trap_relay,
     verify,
@@ -41,6 +46,7 @@ from .db import make_engine, make_sessionmaker, utcnow
 from .external import Corroborator
 from .feeds import external as feed_ranges
 from .feeds import job as feed_job
+from .feeds import publish as feed_publish
 from .never import load_never
 from .never_seed import ensure_seed
 from .reports import select as report_select
@@ -74,6 +80,12 @@ class WorkerContext:
 class CycleReport:
     steps: dict[str, object] = field(default_factory=dict)
     failed: list[str] = field(default_factory=list)
+    standby: bool = False  # M40: nothing ran, the hub is a standby
+
+
+async def is_standby(ctx: WorkerContext) -> bool:
+    async with ctx.sessionmaker() as session:
+        return (await standby.read_role(session, ctx.settings)).standby
 
 
 async def _set_marker(session: AsyncSession, key: str, value: str) -> None:
@@ -99,6 +111,16 @@ async def run_cycle(ctx: WorkerContext) -> CycleReport:
     now = ctx.clock()
     today = now.date()
     out = CycleReport()
+    if await is_standby(ctx):
+        # A standby writes nothing and sends nothing; the active hub does the work (M40). A fenced
+        # old primary also stops serving its feed index, so nobody keeps reading a frozen copy.
+        out.standby = True
+        try:
+            if await asyncio.to_thread(feed_publish.withdraw_index, Path(s.feed_dir)):
+                log.warning("standby hub: the feed index was taken off the feed site")
+        except OSError as exc:
+            log.error("standby hub: could not withdraw the feed index: %s", type(exc).__name__)
+        return out
 
     async def step(name: str, fn: Callable[[AsyncSession], Awaitable[object]]) -> None:
         try:
@@ -231,6 +253,8 @@ async def run_cycle(ctx: WorkerContext) -> CycleReport:
 
 async def healthy(ctx: WorkerContext) -> bool:
     async with ctx.sessionmaker() as session:
+        if (await standby.read_role(session, ctx.settings)).standby:
+            return True  # the database answers; a standby keeps no heartbeat of its own (M40)
         raw = await _get_marker(session, HEARTBEAT)
     if raw is None:
         return False
@@ -261,7 +285,7 @@ async def main_async(argv: list[str]) -> int:
         relay: asyncio.Task[None] | None = None
         try:
             if "--once" in argv:
-                if s.trap_relay_enabled:
+                if s.trap_relay_enabled and not await is_standby(ctx):
                     async with httpx.AsyncClient(
                         timeout=trap_relay.TIMEOUT, follow_redirects=False
                     ) as http:
@@ -274,9 +298,13 @@ async def main_async(argv: list[str]) -> int:
                     trap_relay.run_forever(ctx.sessionmaker, s, clock=ctx.clock),
                     name="trap-relay",
                 )
+            waiting = False
             while True:
-                await run_cycle(ctx)
-                await asyncio.sleep(s.worker_interval_s)
+                report = await run_cycle(ctx)
+                if report.standby and not waiting:
+                    log.info("standby hub: the worker waits for a promotion")
+                waiting = report.standby
+                await asyncio.sleep(standby.STANDBY_POLL_S if waiting else s.worker_interval_s)
         finally:
             if relay is not None:
                 relay.cancel()

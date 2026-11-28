@@ -4,6 +4,9 @@
 nothing is sent until the membership says ``member``. Unset or ``false`` switches everything
 off. The hub address and key ship empty: without both the network cannot be joined. Nothing
 here is a secret (the hub key is public).
+
+M40: ``NETWORK_HUB_URL`` may hold an ordered list (primary first, then a standby hub); the pinned
+key set covers every listed hub. ``hub_url`` is the primary, ``hub_urls`` the whole list.
 """
 
 from __future__ import annotations
@@ -14,7 +17,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
-from suckerpot_netproto import defaults, sign
+from suckerpot_netproto import defaults, enums, sign
 
 TRUE_VALUES = {"1", "true", "yes", "on"}
 MIN_SUBMIT_DELAY_H = 2
@@ -34,16 +37,44 @@ def check_hub_host(host: str) -> None:
         raise ValueError("NETWORK_HUB_URL must name a public DNS host")
 
 
+def check_hub_url(url: str) -> str:
+    """One hub URL: https, a public DNS host, no path, no credentials. Returns it normalised."""
+    url = url.strip().rstrip("/")
+    parts = urlsplit(url)
+    if parts.scheme != "https" or not parts.hostname or parts.path or parts.query:
+        raise ValueError("NETWORK_HUB_URL must be an https URL without a path")
+    if parts.username or parts.password or parts.fragment:
+        raise ValueError("NETWORK_HUB_URL must not hold credentials")
+    check_hub_host(parts.hostname)
+    return url
+
+
+def parse_hub_urls(value: str) -> tuple[str, ...]:
+    """An ordered list of 1 to 3 hub URLs with distinct hosts (M40)."""
+    urls = tuple(check_hub_url(u) for u in value.split(","))
+    if not 1 <= len(urls) <= defaults.MAX_URLS:
+        raise ValueError(f"NETWORK_HUB_URL may list 1 to {defaults.MAX_URLS} hubs")
+    hosts = [(urlsplit(u).hostname or "").lower() for u in urls]
+    if len(set(hosts)) != len(hosts):
+        raise ValueError("NETWORK_HUB_URL lists the same hub twice")
+    return urls
+
+
+def software_version(env: Mapping[str, str]) -> str | None:
+    """This install's release (``SUCKERPOT_RUNNING_VERSION``, set in the image), normalised."""
+    return enums.software_version(env.get("SUCKERPOT_RUNNING_VERSION"))
+
+
 @dataclass(frozen=True, slots=True)
 class NetworkSettings:
     enabled: bool = True
-    hub_url: str = ""
+    hub_url: str = ""  # the primary hub (the first of hub_urls)
     hub_key: str = ""
     interval_s: int = 900
     delay_min_h: float = 2.0
     delay_max_h: float = 20.0
     max_sources: int = 5000
-    # M32 (participant and verifier). ``hub_key`` may hold a pinned set of up to three keys.
+    # M32 (participant and verifier). ``hub_key`` may hold a pinned set of up to four keys.
     stack_mode: str = "full"
     egress_mode: str = "vpn"
     consent: str = ""
@@ -55,10 +86,20 @@ class NetworkSettings:
     verify_daily_cap: int = 100
     verify_host_daily_cap: int = 3
     collector_enabled: bool = False
+    # M40: every hub in order (primary first). Empty means "just hub_url".
+    hub_urls_list: tuple[str, ...] = ()
+    # M40: this install's release, sent with each batch (None: a dev build, nothing is sent).
+    version: str | None = None
 
     @property
     def hub_configured(self) -> bool:
         return bool(self.hub_url and self.hub_key)
+
+    @property
+    def hub_urls(self) -> tuple[str, ...]:
+        if self.hub_urls_list:
+            return self.hub_urls_list
+        return (self.hub_url,) if self.hub_url else ()
 
     @property
     def hub_keys(self) -> tuple[str, ...]:
@@ -85,9 +126,12 @@ class NetworkSettings:
         egress_mode = e.get("EGRESS_MODE", "").strip().lower() or "vpn"
         if egress_mode not in ("vpn", "direct"):
             raise ValueError("EGRESS_MODE must be vpn or direct")
+        urls = parse_hub_urls(url) if url else ()
         settings = cls(
             enabled=e.get("NETWORK_ENABLED", "false").strip().lower() in TRUE_VALUES,
-            hub_url=url,
+            hub_url=urls[0] if urls else "",
+            hub_urls_list=urls,
+            version=software_version(e),
             hub_key=key,
             interval_s=_int(e, "NETWORK_INTERVAL_S", 900, 30, 86_400),
             delay_min_h=float(_int(e, "NETWORK_SUBMIT_DELAY_MIN_H", 2, MIN_SUBMIT_DELAY_H, 23)),
@@ -110,14 +154,8 @@ class NetworkSettings:
         if bool(url) != bool(key):
             raise ValueError("NETWORK_HUB_URL and NETWORK_HUB_KEY must be set together")
         if url:
-            parts = urlsplit(url)
-            if parts.scheme != "https" or not parts.hostname or parts.path or parts.query:
-                raise ValueError("NETWORK_HUB_URL must be an https URL without a path")
-            if parts.username or parts.password or parts.fragment:
-                raise ValueError("NETWORK_HUB_URL must not hold credentials")
-            check_hub_host(parts.hostname)
             try:
-                _ = settings.hub_keys  # parsing is the check: 1 to 3 base64url keys
+                _ = settings.hub_keys  # parsing is the check: 1 to 4 base64url keys
             except ValueError:
                 raise ValueError("NETWORK_HUB_KEY must be a base64url public key") from None
         return settings

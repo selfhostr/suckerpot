@@ -39,7 +39,7 @@ def empty_summary(today: date) -> models.NetworkSummary:
 async def network(request: Request) -> Response:
     ctx = get_ctx(request)
     async with ctx.sessionmaker() as session:
-        await authenticate(request, ctx, session)
+        await authenticate(request, ctx, session, allow_standby=True)
         row = (
             await session.execute(select(NetworkSummaryRow).where(NetworkSummaryRow.id == 1))
         ).scalar_one_or_none()

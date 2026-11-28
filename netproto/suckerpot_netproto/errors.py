@@ -17,6 +17,8 @@ ERROR_STATUS: dict[str, int] = {
     "pseudonym_taken": 409,
     "not_verifier": 403,
     "enrolment_closed": 503,
+    # M40: the hub is a standby (a read-only replica, or fenced). Signed. Try the next hub.
+    "hub_standby": 503,
     "rate_limited": 429,
     "day_not_closed": 400,
     "day_too_old": 400,

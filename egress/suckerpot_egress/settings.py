@@ -55,8 +55,14 @@ def _host_of(url: str) -> str | None:
 
 
 def scope_from_env(e: Mapping[str, str]) -> frozenset[str]:
-    """Direct mode: the hub host and the feed host, from their URLs. Nothing else."""
-    hosts = (_host_of(e.get("NETWORK_HUB_URL", "")), _host_of(e.get("NETWORK_FEED_URL", "")))
+    """Direct mode: the hub hosts and the feed hosts, from their URLs. Nothing else. Each value
+    may be a comma-separated list (a primary and a standby hub, M40)."""
+    urls = [
+        part
+        for name in ("NETWORK_HUB_URL", "NETWORK_FEED_URL")
+        for part in e.get(name, "").split(",")
+    ]
+    hosts = (_host_of(u) for u in urls)
     return frozenset(h for h in hosts if h)
 
 

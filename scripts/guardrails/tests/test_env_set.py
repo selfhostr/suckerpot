@@ -380,3 +380,49 @@ def test_migrate_drops_the_variables_of_the_removed_llm_explainer(
     again = sandbox.run("scripts/env-migrate.sh")
     assert again.returncode == 0 and "LLM" not in again.stdout
     assert (sandbox.root / ".env").read_text() == text
+
+
+def test_migrate_rebuilds_the_hubproxy_allow_list_of_a_direct_participant(
+    sandbox: Sandbox, parse_env: Callable[[Path], dict[str, str]]
+) -> None:
+    """M40: HUBPROXY_ALLOW follows the release's hub URLs (standby included), with the feed hosts
+    only when the install fetches the feed, and never grows past the hosts of the release."""
+    defaults = (ROOT / "config" / "network-defaults.env").read_text(encoding="utf-8")
+    (sandbox.root / "config").mkdir(exist_ok=True)
+    hub, feed = "suckerpot-hub.selfhostr.io:443", "suckerpot-feeds.selfhostr.io:443"
+    feeds_on = "NETWORK_FEED_ENABLED=true\n"
+    sandbox.write_env(BASE_ENV + f"EGRESS_MODE=direct\n{feeds_on}HUBPROXY_ALLOW={hub},{feed}\n")
+    # Placeholders: no standby, nothing changes.
+    (sandbox.root / "config" / "network-defaults.env").write_text(defaults, encoding="utf-8")
+    assert sandbox.run("scripts/env-migrate.sh").returncode == 0
+    assert parse_env(sandbox.root / ".env")["HUBPROXY_ALLOW"] == f"{hub},{feed}"
+
+    def standby(host: str) -> str:
+        return (
+            defaults.replace("<STANDBY_HUB_URL>", f"https://hub.{host}")
+            .replace("<STANDBY_HUB_KEY>", "A" * 43)
+            .replace("<STANDBY_FEED_URL>", f"https://feeds.{host}/v1")
+            .replace("<STANDBY_FEED_KEY>", "RWQ" + "A" * 53)
+        )
+
+    (sandbox.root / "config" / "network-defaults.env").write_text(
+        standby("example.net"), encoding="utf-8"
+    )
+    proc = sandbox.run("scripts/env-migrate.sh")
+    assert proc.returncode == 0, proc.stderr
+    expected = f"{hub},hub.example.net:443,{feed},feeds.example.net:443"
+    assert parse_env(sandbox.root / ".env")["HUBPROXY_ALLOW"] == expected
+    assert "HUBPROXY_ALLOW" in proc.stdout
+    # Run again: unchanged. A standby that moved replaces the old host (still four entries).
+    assert sandbox.run("scripts/env-migrate.sh").returncode == 0
+    assert parse_env(sandbox.root / ".env")["HUBPROXY_ALLOW"] == expected
+    (sandbox.root / "config" / "network-defaults.env").write_text(
+        standby("example.com"), encoding="utf-8"
+    )
+    assert sandbox.run("scripts/env-migrate.sh").returncode == 0
+    allow = parse_env(sandbox.root / ".env")["HUBPROXY_ALLOW"]
+    assert allow == f"{hub},hub.example.com:443,{feed},feeds.example.com:443"
+    # Without the feed: the hub hosts only, whatever the current list held.
+    sandbox.write_env(BASE_ENV + f"EGRESS_MODE=direct\nHUBPROXY_ALLOW={hub},{feed}\n")
+    assert sandbox.run("scripts/env-migrate.sh").returncode == 0
+    assert parse_env(sandbox.root / ".env")["HUBPROXY_ALLOW"] == f"{hub},hub.example.com:443"

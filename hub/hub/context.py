@@ -14,6 +14,7 @@ from .config import Settings
 from .dormant import ServedDays
 from .never import NeverCache
 from .ratelimit import AddressLimiter, Counter
+from .standby import RoleCache, RoleState
 
 Clock = Callable[[], datetime]
 
@@ -32,6 +33,14 @@ class AppContext:
     served_days: ServedDays = field(default_factory=ServedDays)
     # Alternate key of a signing-key rollover: answers carry a second signature (design M32 6.4).
     hub_private_alt: bytes | None = None
+    # M40: active or standby, read from the database at most every 10 seconds.
+    role: RoleCache = field(init=False)
+
+    def __post_init__(self) -> None:
+        self.role = RoleCache(self.settings)
+
+    async def role_state(self, session: AsyncSession) -> RoleState:
+        return await self.role.get(session)
 
     @property
     def hub_key(self) -> str:

@@ -149,40 +149,63 @@ def test_no_service_other_than_the_worker_and_admin_gets_a_new_network() -> None
     assert {n for n, s in overlay.items() if "networks" in s} == {"hub-worker", "hub-admin"}
 
 
-def test_egress_clients_have_no_direct_route_out() -> None:
+PICK = "hub-out${HUB_EGRESS_PROXY:+-proxy}${HUB_EGRESS_NETWORK:+-net}"
+
+
+def _pick(proxy: bool, net: bool | None = None) -> str:
+    """What compose makes of the network entry for a given pair of settings."""
+    net = proxy if net is None else net
+    return PICK.replace("${HUB_EGRESS_PROXY:+-proxy}", "-proxy" if proxy else "").replace(
+        "${HUB_EGRESS_NETWORK:+-net}", "-net" if net else ""
+    )
+
+
+def test_egress_clients_use_the_proxy_network_only_when_a_proxy_is_set() -> None:
     doc = _overlay()
     base_nets = _base()["networks"]
     for name in ("hub-worker", "hub-admin"):
         kind, nets = doc["services"][name]["networks"]
-        assert kind == "override" and sorted(nets) == ["egress", "hub-internal"]
-        assert "hub-out" not in nets
-        # Every network but the external proxy network is internal.
+        assert kind == "override" and nets == ["hub-internal", PICK]
         assert base_nets["hub-internal"] == {"internal": True}
-    egress = doc["networks"]["egress"]
+    assert _pick(False) == "hub-out" and _pick(True) == "hub-out-proxy-net"
+    egress = doc["networks"]["hub-out-proxy-net"]
     assert egress["external"] is True
-    assert egress["name"].startswith("${HUB_EGRESS_NETWORK:?")
+    assert egress["name"] == "${HUB_EGRESS_NETWORK:-hub-egress-network-not-set}"
+
+
+def test_a_half_set_proxy_pair_fails_closed() -> None:
+    """A proxy without its network, or a network without a proxy, names a network that no file
+    defines: compose refuses to start instead of falling back to direct egress."""
+    defined = set(_base()["networks"]) | set(_overlay()["networks"])
+    assert _pick(False, False) in defined and _pick(True, True) in defined
+    assert _pick(True, False) == "hub-out-proxy" and _pick(True, False) not in defined
+    assert _pick(False, True) == "hub-out-net" and _pick(False, True) not in defined
 
 
 def test_the_only_non_internal_networks_are_hub_public_and_the_external_one() -> None:
     nets = _base()["networks"]
     open_nets = {n for n, v in nets.items() if not v.get("internal")}
     assert open_nets == {"hub-public", "hub-out"}
-    users: dict[str, set[str]] = {n: set() for n in open_nets}
     overlay = _overlay()["services"]
-    for name, svc in _base()["services"].items():
-        nets_of = overlay.get(name, {}).get("networks", svc.get("networks", []))
-        if isinstance(nets_of, tuple):
-            nets_of = nets_of[1]
-        for n in nets_of:
-            if n in users:
-                users[n].add(name)
-    assert users == {"hub-public": {"caddy"}, "hub-out": set()}
+    for proxy in (False, True):
+        users: dict[str, set[str]] = {n: set() for n in open_nets}
+        for name, svc in _base()["services"].items():
+            nets_of = overlay.get(name, {}).get("networks", svc.get("networks", []))
+            if isinstance(nets_of, tuple):
+                nets_of = nets_of[1]
+            for n in nets_of:
+                n = _pick(proxy) if n == PICK else n
+                if n in users:
+                    users[n].add(name)
+        direct = set() if proxy else {"hub-worker", "hub-admin"}
+        assert users == {"hub-public": {"caddy"}, "hub-out": direct}
 
 
 def test_proxy_environment_is_set_for_egress_clients() -> None:
     for name in ("hub-worker", "hub-admin"):
         env = _overlay()["services"][name]["environment"]
-        assert env["HTTPS_PROXY"].startswith("${HUB_EGRESS_PROXY:?")
+        # Empty when unset: no proxy variable counts (hub/hub/reports/tunnel.py, egress_check).
+        assert env["HTTPS_PROXY"] == "${HUB_EGRESS_PROXY:-}"
         assert env["HTTP_PROXY"] == env["HTTPS_PROXY"]
         assert env["NO_PROXY"] == "hub-db,localhost,127.0.0.1"
 

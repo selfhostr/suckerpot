@@ -374,8 +374,8 @@ The network is an experimental preview and is off by default. Details are in [Th
 | Variable | Default | Service | Description |
 | --- | --- | --- | --- |
 | `NETWORK_ENABLED` | `false` | `ingest`, `api` | Master switch. It only unlocks joining. With `false` (the default in Compose) the worker never contacts the hub, and the Network pages explain how to allow it. An install that already has `NETWORK_ENABLED=true` in its `.env` keeps it |
-| `NETWORK_HUB_URL` | empty | `ingest`, `api` | Address of the hub, for example `https://hub.example.org`. Must be HTTPS, with no path and no credentials. Set it together with `NETWORK_HUB_KEY` |
-| `NETWORK_HUB_KEY` | empty | `ingest`, `api` | The hub's public key (base64url, 32 bytes). The node refuses any answer that this key did not sign |
+| `NETWORK_HUB_URL` | empty | `ingest`, `api` | Address of the hub, for example `https://hub.example.org`. Must be HTTPS, with no path and no credentials. An ordered, comma-separated list of 1 to 3 hubs is accepted: the primary first, then a standby hub ([When the hub is down](network.md#when-the-hub-is-down)). Set it together with `NETWORK_HUB_KEY` |
+| `NETWORK_HUB_KEY` | empty | `ingest`, `api` | The hub's public key (base64url, 32 bytes), or the comma-separated keys of every listed hub (1 to 4). The node refuses any answer that none of these keys signed |
 
 Notes:
 
@@ -398,7 +398,7 @@ Participant mode is described in [Join the network](participate.md). The install
 | `COLLECTOR_VERIFY_ENABLED` | `false` | `collector` | Let the collector fetch links for the network |
 | `AUTO_UPDATE_ENABLED` | `false` (`true` in participant mode) | scripts | Check for new signed releases every 6 hours from the user's crontab and install one once it is 48 hours old. See [Updates](updates.md#automatic-updates) |
 
-The hub address and key are not in `.env` by default. They ship inside each release (`config/network-defaults.env`), and an explicit `.env` value always wins. `NETWORK_HUB_KEY` accepts up to three comma-separated keys, for a key rollover.
+The hub address and key are not in `.env` by default. They ship inside each release (`config/network-defaults.env`), and an explicit `.env` value always wins. `NETWORK_HUB_KEY` accepts up to four comma-separated keys: a key rollover, and the keys of a standby hub. A release that names a standby hub (`NETWORK_HUB_STANDBY_URL` and `NETWORK_HUB_STANDBY_KEY` in `config/network-defaults.env`) adds it after the primary, unless `.env` sets its own hub.
 
 ### Community lists (M30)
 
@@ -834,8 +834,8 @@ The sweep runs every minute: a pass over the last three hours, then, until it ha
 
 | Variable | Default | Service | Description |
 | --- | --- | --- | --- |
-| `NETWORK_FEED_URL` | the shipped default | `ingest`, `api` | Base address of the feed, for example `https://feeds.example.org/v1`. HTTPS only, no query string, no credentials. The API shows it as the copy address. Leave it out to use the address shipped with the release; set it by hand in `.env` to override (then set the key too). |
-| `NETWORK_FEED_KEY` | the shipped default | `ingest` | The feed's minisign public key, starting with `RW`. This is not the hub key. Leave it out to use the key shipped with the release; set it by hand in `.env` to override. |
+| `NETWORK_FEED_URL` | the shipped default | `ingest`, `api` | Base address of the feed, for example `https://feeds.example.org/v1`. HTTPS only, no query string, no credentials. A comma-separated list of 1 to 3 feed sites (primary first, then a standby hub's) is accepted; the node uses the first one that serves a valid copy. The API shows the first as the copy address. Leave it out to use the address shipped with the release; set it by hand in `.env` to override (then set the key too). |
+| `NETWORK_FEED_KEY` | the shipped default | `ingest` | The feed's minisign public key, starting with `RW`, or the comma-separated keys of every listed feed site (1 to 4). This is not the hub key. Leave it out to use the key shipped with the release; set it by hand in `.env` to override. |
 | `NETWORK_FEED_INTERVAL_S` | `3600` | `ingest` | Seconds between fetches, from 900 to 86400 |
 | `NETWORK_FEED_LISTS` | `inbound,outbound,outbound-domains` | `ingest` | Lists to store. Choose from `inbound`, `inbound-high`, `outbound`, `outbound-high` and `outbound-domains`. The high lists are subsets, and each stored row carries its tier. |
 

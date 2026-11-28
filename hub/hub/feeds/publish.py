@@ -95,6 +95,20 @@ def current_serial(root: Path) -> int:
     return idx.serial if idx is not None else 0
 
 
+def withdraw_index(root: Path) -> bool:
+    """Take the signed index off the feed site (M40: a standby hub serves no feed, so nodes and
+    readers move to the active hub's site). The index goes first, then its gzip copy and its
+    signature. The list files stay, unreachable without an index. True when something went."""
+    gone = False
+    for name in (INDEX, INDEX + ".gz", INDEX + ".minisig"):
+        try:
+            (root / name).unlink()
+            gone = True
+        except FileNotFoundError:
+            continue
+    return gone
+
+
 def index_remaining(root: Path, now: datetime) -> timedelta | None:
     """Validity left on the published index, or ``None`` when there is none."""
     idx = read_index(root)

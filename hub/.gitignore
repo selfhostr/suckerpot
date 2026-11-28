@@ -3,3 +3,5 @@ secrets/
 .env
 Caddyfile.local
 docker-compose.local.yml
+# The replication pg_hba file names the peer hub's tunnel address (M40): kept local.
+pg/pg_hba.conf

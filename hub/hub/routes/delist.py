@@ -28,7 +28,7 @@ from starlette.responses import Response
 from suckerpot_netproto import ProtoError, pow, sign
 from suckerpot_netproto.feeds.models import LIST_IDS
 
-from ..auth import MAX_BODY_DEFAULT, read_body, record_failure, reply
+from ..auth import MAX_BODY_DEFAULT, read_body, record_failure, refuse_on_standby, reply
 from ..context import get_ctx
 from .lookup import limit_unsigned, normalize_value
 
@@ -116,6 +116,7 @@ async def challenge(request: Request) -> Response:
     )
     if wait:
         raise ProtoError("rate_limited", str(wait))
+    await refuse_on_standby(ctx)  # M40: a standby stores no request
     try:
         ChallengeBody.model_validate(_json(body))
     except ValidationError as exc:
@@ -158,6 +159,7 @@ async def submit(request: Request) -> Response:
     s = ctx.settings
     body = await read_body(request, MAX_BODY_DEFAULT)
     limit_unsigned(request, ctx)
+    await refuse_on_standby(ctx)
     try:
         req = DelistBody.model_validate(_json(body))
         raw_challenge = sign.b64u_decode(req.challenge)

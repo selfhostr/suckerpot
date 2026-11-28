@@ -351,9 +351,11 @@ def test_check_participant_ignores_a_full_install(pscripts: Path) -> None:
         ({"HUBPROXY_ALLOW": "Hub.Example.org:443"}, "malformed"),
         (
             {
-                "HUBPROXY_ALLOW": "a.example.org:443,b.example.org:443,c.example.org:443,d.example.org:443"
+                # M40: four is the hub and feed hosts of a primary and a standby hub.
+                "HUBPROXY_ALLOW": "a.example.org:443,b.example.org:443,c.example.org:443,"
+                "d.example.org:443,e.example.org:443"
             },
-            "more than 3",
+            "more than 4",
         ),
         ({"EGRESS_PROXY_PASSWORD": "short"}, "EGRESS_PROXY_PASSWORD"),
         ({"NETWORK_VERIFIER": "true"}, "needs a VPN"),

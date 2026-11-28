@@ -3,6 +3,12 @@
 Order of checks, before the body is parsed: size, header syntax, timestamp, signature (with the
 key in the header), known key, nonce, rate limit. Replies carry ``X-SPN-Hub-Signature`` bound
 to the request nonce.
+
+M40: on a standby hub (a read-only replica, or fenced) a signed request is authenticated without
+any write (no nonce stored, no day counters, no ``last_active_day``) and then answered with a
+signed ``hub_standby``, unless the route only reads (``allow_standby``). For ``MAX_SKEW_S`` after
+a promotion every signed request is refused (``stale_timestamp``): asynchronous replication may
+have lost the old primary's last nonces, and a request timestamp cannot prove it came later.
 """
 
 from __future__ import annotations
@@ -91,21 +97,33 @@ async def authenticate(
     session: AsyncSession,
     *,
     limit: int = MAX_BODY_DEFAULT,
+    allow_standby: bool = False,
 ) -> tuple[Caller, bytes]:
-    """Run the seven checks for a signed request from an enrolled node."""
+    """Run the seven checks for a signed request from an enrolled node.
+
+    ``allow_standby``: the route only reads, so a standby hub serves it (M40)."""
+    role = await ctx.role_state(session)
+    standby = role.standby
     wait = ctx.address_limiter.blocked(request)
     if wait:
         # The limiter stays first (no lookup, no signature check for a blocked address). The block
         # is counted instead: a day with many blocks never counts as a pseudonym holder's silence.
-        try:
-            await ctx.served_days.blocked(session, ctx.now())
-        except Exception:  # the marker is best effort; the answer stays the same
-            await session.rollback()
+        if not standby:  # a standby writes nothing, and serves nobody's days
+            try:
+                await ctx.served_days.blocked(session, ctx.now())
+            except Exception:  # the marker is best effort; the answer stays the same
+                await session.rollback()
         raise ProtoError("rate_limited", str(wait))
     try:
         body = await read_body(request, limit)  # 1. size
         parsed = _headers(request)  # 2. headers
         sign.check_timestamp(parsed.timestamp, ctx.now().timestamp())  # 3. timestamp
+        if role.promoted_at is not None and (
+            parsed.timestamp < role.promoted_at.timestamp() + sign.MAX_SKEW_S
+        ):
+            # M40: possibly signed before the promotion, by a node whose clock may run up to
+            # MAX_SKEW_S ahead. Its nonce may be one the replica never received: refuse it.
+            raise ProtoError("stale_timestamp")
         node = (
             await session.execute(select(Node).where(Node.pubkey == parsed.public))
         ).scalar_one_or_none()  # 4. key known
@@ -121,11 +139,26 @@ async def authenticate(
             raise ProtoError("bad_signature")
         _bind_signed(request, parsed)
         if node is None:  # 4. a proven key we do not know: the answer is signed (a node can tell)
-            raise ProtoError("unknown_node")
+            # A standby may lag behind: it never tells a node that its membership is gone.
+            raise ProtoError("hub_standby" if standby else "unknown_node")
     except ProtoError as exc:
-        if exc.code not in ("too_large", "rate_limited"):
-            record_failure(ctx, request)
+        if exc.code not in ("too_large", "rate_limited", "hub_standby"):
+            if standby:
+                ctx.address_limiter.record_failure(request)  # memory only
+            else:
+                record_failure(ctx, request)
         raise
+    if standby:
+        caller = Caller(
+            node.id, node.pubkey, node.standing, node.reputation, node.enrolled_day, parsed.nonce
+        )
+        await session.rollback()  # end the read-only transaction; nothing was written
+        if not allow_standby:
+            raise ProtoError("hub_standby")
+        wait = ctx.node_limiter.hit(str(caller.node_id))
+        if wait:
+            raise ProtoError("rate_limited", str(wait))
+        return caller, body
     # 6. nonce: single use for NONCE_TTL. Committed right away so a failed request still burns it.
     nonce_raw = sign.b64u_decode(parsed.nonce)
     inserted = await session.execute(
@@ -181,7 +214,17 @@ async def authenticate_new_key(
         record_failure(ctx, request)
         raise ProtoError("bad_signature")
     _bind_signed(request, parsed)
+    await refuse_on_standby(ctx)
     return parsed.public, parsed.nonce, body
+
+
+async def refuse_on_standby(ctx: AppContext) -> None:
+    """Raise ``hub_standby`` on a standby hub (M40). Call it after the answer is bound, so that a
+    node can trust the refusal."""
+    async with ctx.sessionmaker() as session:
+        standby = (await ctx.role_state(session)).standby
+    if standby:
+        raise ProtoError("hub_standby")
 
 
 # --- replies ---

@@ -1,0 +1,14 @@
+# pg_hba.conf for a hub with streaming replication (design M40, hub/README.md "Standby hub").
+# Copy it to hub/pg/pg_hba.conf (not tracked) and put the PEER hub's WireGuard address on the
+# replication line. The first matching line wins.
+#
+# TYPE  DATABASE     USER        ADDRESS            METHOD
+# The container's own socket (health check, psql through `docker compose exec`).
+local   all          all                            trust
+# The replication user, from the other hub's WireGuard address only (a single /32 or /128).
+host    replication  replicator  192.0.2.2/32       scram-sha-256
+# The hub's own services (api, worker, admin, backup, migrate) on hub-internal: its fixed subnet,
+# HUB_INTERNAL_SUBNET of docker-compose.replication.yml. Not samenet, which would also admit the
+# hub-repl bridge.
+host    all          all         198.18.78.0/24     scram-sha-256
+# Everything else, including any other address on the WireGuard link, is refused.

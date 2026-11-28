@@ -938,15 +938,18 @@ def _mem_bytes(value: str) -> int:
 
 
 def check_hubproxy_allow(value: str, defaults: str) -> list[str]:
-    """M32: ``HUBPROXY_ALLOW`` holds at most two ``<name>:443`` entries naming default hosts."""
+    """M32: ``HUBPROXY_ALLOW`` holds one to four ``<name>:443`` entries naming default hosts (the
+    hub and feed hosts, and those of the optional standby hub, M40)."""
     problems: list[str] = []
     hosts = {
         m.group(1)
-        for m in re.finditer(r"^NETWORK_(?:HUB|FEED)_URL=https://([a-z0-9.-]+)", defaults, re.M)
+        for m in re.finditer(
+            r"^NETWORK_(?:HUB|FEED)(?:_STANDBY)?_URL=https://([a-z0-9.-]+)", defaults, re.M
+        )
     }
     entries = [e for e in value.split(",") if e.strip()]
-    if not 1 <= len(entries) <= 2:
-        problems.append("HUBPROXY_ALLOW must hold one or two entries")
+    if not 1 <= len(entries) <= 4:
+        problems.append("HUBPROXY_ALLOW must hold one to four entries")
     for entry in entries:
         host, _, port = entry.strip().rpartition(":")
         if port != "443" or not host:

@@ -14,6 +14,9 @@ def test_valid_allow_lists() -> None:
         "suckerpot-feeds.selfhostr.io:443",
     )
     assert parse_allow("a.example.org,a.example.org") == ("a.example.org:443",)
+    # M40: the hub and feed hosts of a primary and a standby hub.
+    four = "hub.example.org,feeds.example.org,hub2.example.net,feeds2.example.net"
+    assert len(parse_allow(four)) == 4
 
 
 @pytest.mark.parametrize(
@@ -21,7 +24,7 @@ def test_valid_allow_lists() -> None:
     [
         "",
         " , ",
-        "a.example.org,b.example.org,c.example.org",
+        "a.example.org,b.example.org,c.example.org,d.example.org,e.example.org",
         "suckerpot-hub.selfhostr.io:80",
         "suckerpot-hub.selfhostr.io:8443",
         "203.0.113.5",

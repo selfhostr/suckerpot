@@ -163,9 +163,11 @@ async def test_a_closed_gate_makes_no_call() -> None:
 async def test_only_the_configured_host_and_protocol_paths_are_reachable() -> None:
     client = HubClient(settings(), ident.generate(), gate=FakeGate())  # type: ignore[arg-type]
     with pytest.raises(ValueError):
-        client._url("/etc/passwd")
+        client._url(HUB_URL, "/etc/passwd")
     with pytest.raises(ValueError):
-        client._url("@evil.example.org/v1/x")
+        client._url(HUB_URL, "@evil.example.org/v1/x")
+    with pytest.raises(ValueError):
+        client._url("https://evil.example.net", "/v1/info")  # not a listed hub
     with pytest.raises(ValueError):
         HubClient(NetworkSettings())
     assert sign.node_key(ident.generate().public)

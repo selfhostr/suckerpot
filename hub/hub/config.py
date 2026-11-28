@@ -89,6 +89,9 @@ class Settings:
     allow_documentation: bool = False
     # Read the client address from the proxy header of the reverse proxy in front of the hub.
     trust_proxy: bool = False
+    # M40: "auto" (standby while the database is a replica, active otherwise) or "standby" (the
+    # fence: never write, whatever the database says).
+    role: str = "auto"
 
     # Proof of work and enrolment caps.
     pow_difficulty: int = 27
@@ -228,6 +231,9 @@ class Settings:
         verify_mode = e.get("HUB_VERIFY_MODE", "off") or "off"
         if verify_mode not in {"off", "review", "auto"}:
             raise ConfigError("HUB_VERIFY_MODE must be off, review or auto")
+        role = (e.get("HUB_ROLE", "auto") or "auto").strip().lower()
+        if role not in {"auto", "standby"}:
+            raise ConfigError("HUB_ROLE must be auto or standby")
         delay_min = _int(e, "HUB_VERIFY_DELAY_MIN_H", 6, 0, 720)
         delay_max = _int(e, "HUB_VERIFY_DELAY_MAX_H", 30, 0, 720)
         if delay_max < delay_min:
@@ -280,6 +286,7 @@ class Settings:
             signing_key_file=e.get("HUB_SIGNING_KEY_FILE", ""),
             allow_documentation=_bool(e, "HUB_ALLOW_DOCUMENTATION"),
             trust_proxy=_bool(e, "HUB_TRUST_PROXY"),
+            role=role,
             pow_difficulty=_int(e, "HUB_POW_DIFFICULTY", 27, 0, 40),
             enrol_soft_cap=_int(e, "HUB_ENROL_SOFT_CAP", 3, 0),
             enrol_hard_cap=_int(e, "HUB_ENROL_HARD_CAP", 5000, 0),
