@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- Split node: trap packs on the sensors host. `scripts/split.sh traps-export FILE` copies the trap pack bundle the core verified to `FILE` and `FILE.minisig`, and `split.sh export` writes it next to the export file when the core has one. On the sensors host, `split.sh traps-import FILE` (or `just trap-import`) checks it with the web sensor's own code, inside the web sensor image and with no network (signature against the release's public pack key, seq, shape, never older than the installed bundle), then installs it for the web sensor, which checks it again. The sensors host needs no private key and no network access. The export also carries a `TRAP_PACK_KEY` override (a public key). See [Trap packs on the sensors host](docs/deployment.md#trap-packs-on-the-sensors-host).
+- Split node: `proxmox-firewall.sh --role sensors|core --link-peer ADDR [--link-port N]`. The sensors VM may reach the core on the WireGuard port only; the core takes nothing but WireGuard from the sensors VM (not its admin SSH, not a private port) and never opens a connection to it, so the sensors host starts the tunnel. Without `--role` the file is unchanged.
+
+### Changed
+
+- Split node: `verify-images.sh` verifies and pulls only the images of the host's role: the twelve sensor images and `hubproxy` (for `sensorlink`) on a sensors host, every image but the sensor ones on a core. One host verifies every image, as before; `--only` still wins.
+- Split node: `just egress-check` checks each host for what it runs. On the core, the sensor part checks that no sensor runs there and that `corelink` has no way out (instead of failing because no sensor runs). On a sensors host, which has no egress of its own, every mode checks the isolation of the sensors (plus: none reaches the core's tunnel address by itself) and of `sensorlink` (no outside name, no way out), instead of stopping on the missing `egress` profile.
+
 ## [0.16.0] - 2026-11-28
 
 ### Added

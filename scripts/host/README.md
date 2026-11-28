@@ -176,6 +176,10 @@ if the Docker networks are created later.
 
 ## Verify
 
+Split node: on the core and on the sensors host, `just egress-check` also checks the link relay
+(`corelink`, `sensorlink`) has no way out once the table with `--core-link` or `--sensors-link`
+is loaded, and on the sensors host that no sensor reaches the core's tunnel address by itself.
+
 Egress: with the `egress` profile up, run `just egress-check`, then
 `sudo nft list table inet suckerpot_host`. The `sp-vpn` accept rule counts the tunnel
 handshake packets; the `sp-vpn` drop counters stay at 0 unless something inside `vpn`
@@ -320,6 +324,31 @@ IN ACCEPT -source 192.0.2.50 -p tcp -dport 8443 # SuckerPot: port 8443 from the 
 IN DROP -p tcp -dport 8443 # SuckerPot: port 8443 from nowhere else
 ```
 
+### Split node (`--role`)
+
+A node [split across two hosts](../../docs/deployment.md#split-across-two-hosts) runs on two VMs,
+and each gets its own file. Pass `--role` and the LAN address of the other VM (the endpoint of the
+WireGuard tunnel); `--link-port N` when WireGuard does not listen on 51820:
+
+```
+# the sensors VM (DMZ): the core is 192.0.2.10
+scripts/host/proxmox-firewall.sh --vmid 211 ... --role sensors --link-peer 192.0.2.10
+# the core VM (LAN): the sensors VM is 192.0.2.11
+scripts/host/proxmox-firewall.sh --vmid 210 ... --role core --link-peer 192.0.2.11
+```
+
+| Role | Added rules | Why |
+| --- | --- | --- |
+| `sensors` | `OUT ACCEPT -dest <core> -p udp -dport 51820`, before the private-range drops | The tunnel to the core, and nothing else of it or of the LAN. |
+| `core` | `OUT DROP -dest <sensors VM>` right after the DHCP drops; `IN ACCEPT -source <sensors VM> -p udp -dport 51820` and `IN DROP -source <sensors VM>` before the admin rules | The sensors VM is treated as hostile: it reaches the WireGuard port only, never the admin SSH or a private port, even when `--admin-from` or `--private-from` covers it, and the core never opens a connection to it. |
+
+Proxmox accepts established traffic before these rules, so the tunnel's replies pass. Since the
+core never starts a connection to the sensors VM, the sensors host must be the side that starts
+the tunnel: `Endpoint` and `PersistentKeepalive = 25` in its WireGuard settings, no `Endpoint`
+for it on the core. Without `--role` (or with `--role all`) the file is exactly what it was.
+The options stay the same for both roles. Inside the VMs, the nftables table still needs its
+link option (`--core-link` or `--sensors-link`).
+
 ### Source addresses (`--vm-addr`)
 
 Without it, a compromised VM can send packets with any source address. With `--vm-addr ADDR`
@@ -354,7 +383,8 @@ gets `firewall=1` would silently lose its traffic. Only the NIC that has a set i
 Optional: `--gateway-all` (every port of the gateway), `--dns ADDR` (another resolver, DNS only,
 IPv4 or IPv6; repeat it), `--allow-out ADDR` (another LAN host, every port; repeat it),
 `--vm-addr ADDR` and `--vm-nic NAME` (see above), `--private-port N`
-(repeat it), `--private-from ADDR` (repeat it), `--private-from-admin`, `--apply`, `--replace`,
+(repeat it), `--private-from ADDR` (repeat it), `--private-from-admin`, `--role all|core|sensors`
+with `--link-peer ADDR` and `--link-port N` (a split node, see above), `--apply`, `--replace`,
 `--set-nic-firewall`, `--undo`.
 
 Every value is checked before anything else happens (whole numbers for ports, real IPv4 and
