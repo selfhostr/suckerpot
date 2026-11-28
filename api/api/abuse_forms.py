@@ -9,7 +9,8 @@ mails the node sent.
 
 One kit per provider: the open form reports of one provider (its directory entry, else its
 recipient) are shown as one card with one kit, and "Submitted" on it marks every report of the
-group. The kit's reference (``ref <token>``) is the token of the group's first report.
+group. The kit's reference (``ref <token>``) is the token of the group's first report; the reports
+sent together share ``form_kit``, so a reply to the kit counts for each of them.
 
 Every field of the kit, its evidence file and the fill data of the browser helper pass the
 identity guard on their own and together (``suckerpot_reporting.forms.guard_kit``) right before
@@ -671,6 +672,9 @@ async def mark_submitted(
     principal = await current_principal(request)
     actor = principal.username if principal else "anonymous"
     now = datetime.now(UTC)
+    # The reports sent here share the kit's id: a reply that quotes the kit's reference (the
+    # first report's token) counts for every one of them (ingest, replies).
+    kit = uuid.uuid4()
     revisions = {r.id: r.revision for r, _ in group}
     # Lock the reports (in id order): a rebuild that comes in now waits, then finds them no
     # longer drafts.
@@ -712,7 +716,9 @@ async def mark_submitted(
             res = await db.execute(
                 update(AbuseReportRow)
                 .where(AbuseReportRow.id == r.id, AbuseReportRow.status == "reviewed")
-                .values(status="sent", sent_at=now, sent_by=actor[:120], sent_via="form")
+                .values(
+                    status="sent", sent_at=now, sent_by=actor[:120], sent_via="form", form_kit=kit
+                )
             )
         except DBAPIError:
             await db.rollback()

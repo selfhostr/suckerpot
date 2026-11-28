@@ -511,7 +511,9 @@ async def test_submitted_on_the_provider_kit_marks_every_report(
     async with owner_engine() as owner, owner.connect() as conn:
         rows = (
             await conn.execute(
-                text("SELECT id, status, sent_via FROM abuse_reports WHERE id IN (:a, :b)"),
+                text(
+                    "SELECT id, status, sent_via, form_kit FROM abuse_reports WHERE id IN (:a, :b)"
+                ),
                 {"a": draft, "b": older},
             )
         ).all()
@@ -519,8 +521,28 @@ async def test_submitted_on_the_provider_kit_marks_every_report(
             text("SELECT count(*) FROM audit_log WHERE action = 'abuse.form_submitted'")
         )
     assert {(s.status, s.sent_via) for s in rows} == {("sent", "form")} and len(rows) == 2
+    # Sent together in one kit: a reply to the kit's reference counts for both.
+    assert len({s.form_kit for s in rows}) == 1 and rows[0].form_kit is not None
     assert audit == 2
     assert (await client.get("/api/v1/abuse/forms")).json()["items"] == []
+    # A verified reply to the kit's reference is linked to its first report; the page of the
+    # other report shows it too, with the outcome of the source it names.
+    reply = await run(
+        "INSERT INTO abuse_replies (source, received_at, report_id, match_method, verified, "
+        "classification, size_bytes) VALUES ('paste', now(), :r, 'token', true, 'resolved', 1) "
+        "RETURNING id",
+        r=older,
+    )
+    await run(
+        "INSERT INTO abuse_subject_outcomes (report_id, kind, subject_type, value, reply_id) "
+        "VALUES (:r, 'attack_source', 'ip', :v, :p)",
+        r=draft,
+        v=SOURCES[0],
+        p=int(reply[0][0]),
+    )
+    page = (await client.get(f"/api/v1/abuse/reports/{FORM_ID}")).json()
+    assert [(x["id"], x["report"]) for x in page["replies"]] == [(int(reply[0][0]), str(OLDER_ID))]
+    assert {x["value"]: x["outcome"] for x in page["subjects"]}[SOURCES[0]] == "resolved"
 
 
 async def test_ticking_some_sources_of_the_provider_kit(

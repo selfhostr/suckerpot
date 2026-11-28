@@ -2,7 +2,8 @@
 
 First hit wins: our own Message-ID, the reply token, the XARF ``report_id`` of one source (M38),
 a delivery status notification that returns one of those, a ticket id we have seen from the same
-sender, and last the sender's domain (only when exactly one recent report went to that domain).
+sender, and last the sender's domain (only when exactly one recent report went to that domain; the
+reports submitted together in one form kit count as one).
 The answer to "may this reply change an outcome" is separate: ``is_verified``.
 """
 
@@ -69,6 +70,12 @@ class Trust:
 class RecentReport:
     id: int
     trust: Trust
+    kit: str | None = None  # ``form_kit``: the reports submitted together in one form kit
+
+    @property
+    def sent_as(self) -> str:
+        """One mail, or one form kit: the reports a single answer can be about."""
+        return f"kit:{self.kit}" if self.kit else f"report:{self.id}"
 
 
 NO_MATCH: Final = Match(None, "none")
@@ -149,7 +156,7 @@ async def recent_reports(session: AsyncSession, days: int) -> list[RecentReport]
     rows = (
         await session.execute(
             text(
-                "SELECT r.id, rec.mailbox, rec.override_mailbox, rec.reply_domains "
+                "SELECT r.id, r.form_kit, rec.mailbox, rec.override_mailbox, rec.reply_domains "
                 "FROM abuse_reports r JOIN abuse_recipients rec ON rec.id = r.recipient_id "
                 "WHERE r.status IN ('sent', 'closed') AND NOT r.demo "
                 "AND r.sent_at >= now() - make_interval(days => :d) "
@@ -159,7 +166,11 @@ async def recent_reports(session: AsyncSession, days: int) -> list[RecentReport]
         )
     ).all()
     return [
-        RecentReport(r.id, trust_of(r.mailbox, r.override_mailbox, extra=r.reply_domains or ()))
+        RecentReport(
+            r.id,
+            trust_of(r.mailbox, r.override_mailbox, extra=r.reply_domains or ()),
+            str(r.form_kit) if r.form_kit else None,
+        )
         for r in rows
     ]
 
@@ -255,9 +266,11 @@ async def find_match(
         if len(rows) == 1:
             return Match(int(rows[0].report_id), "ticket")
     if reply.from_domain:
-        hits = [r.id for r in recent if r.trust.covers(reply.from_address, reply.from_domain)]
-        if len(hits) == 1:
-            return Match(hits[0], "sender_domain")
+        hits = [r for r in recent if r.trust.covers(reply.from_address, reply.from_domain)]
+        # The reports of one form kit were one submission: they count as one recent report,
+        # and the reply goes to the first of them (its outcome counts for the whole kit).
+        if len({r.sent_as for r in hits}) == 1:
+            return Match(min(r.id for r in hits), "sender_domain")
     return NO_MATCH
 
 

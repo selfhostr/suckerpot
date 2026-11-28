@@ -18,6 +18,7 @@ from typing import Any
 
 import pytest
 from sqlalchemy import text
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from suckerpot_db import create_engine
 from suckerpot_db.secretbox import Credential, SecretBox
@@ -1356,3 +1357,113 @@ async def test_a_linked_reply_never_undoes_the_owners_clear(world: World) -> Non
     await outcome.ensure_rows(world.factory)
     await outcome.recompute(world.factory)
     assert (await _desk(world, rid)).form_only is False
+
+
+async def _form_kit(world: World, values: list[str], *, kit: bool = True) -> list[tuple[int, str]]:
+    """Form reports, one per address and recipient (two abuse mailboxes of one provider), sent
+    together in one kit as the API's "Submitted" does. Returns (id, reply token) per report."""
+    out: list[tuple[int, str]] = []
+    async with world.owner.begin() as conn:
+        kit_id = await conn.scalar(text("SELECT gen_random_uuid()"))
+        for value in values:
+            world.n += 1
+            rec = await conn.scalar(
+                text(
+                    "INSERT INTO abuse_recipients (mailbox, source, form_only, form_source) "
+                    "VALUES (:m, 'rdap', true, 'manual') RETURNING id"
+                ),
+                {"m": f"abuse{world.n}@example.net"},
+            )
+            rid = int(
+                await conn.scalar(
+                    text(
+                        "INSERT INTO abuse_reports (public_id, id_seed, recipient_id, kind, "
+                        "status, demo, window_start, window_end, subject_count, evidence, "
+                        "content_sha256, guard_ok, channel, week) VALUES (gen_random_uuid(), "
+                        "gen_random_uuid(), :r, 'digest', 'reviewed', false, now(), now(), 1, "
+                        "'{}', 'x', true, 'form', date_trunc('week', now())::date) RETURNING id"
+                    ),
+                    {"r": rec},
+                )
+                or 0
+            )
+            await conn.execute(
+                text(
+                    "INSERT INTO abuse_report_subjects (report_id, kind, subject_type, value, "
+                    "first_ts, last_ts, sessions, events) VALUES (:r, 'attack_source', 'ip', :v, "
+                    "now() - interval '3 days', now() - interval '3 days', 1, 2)"
+                ),
+                {"r": rid, "v": value},
+            )
+            await conn.execute(
+                text(
+                    "UPDATE abuse_reports SET status = 'sent', sent_at = now() - interval '2 days', "
+                    "sent_by = 'admin', sent_via = 'form', form_kit = :k WHERE id = :i"
+                ),
+                {"i": rid, "k": kit_id if kit else None},
+            )
+            token = await conn.scalar(
+                text("SELECT reply_token FROM abuse_reports WHERE id = :i"), {"i": rid}
+            )
+            out.append((rid, str(token)))
+    return out
+
+
+async def test_a_reply_to_a_form_kit_counts_for_every_report_of_the_kit(world: World) -> None:
+    await world.profile(trusted="mx.example.org")
+    (first, token), (second, _) = await _form_kit(world, ["198.51.100.7", "198.51.100.8"])
+    ((alone, _),) = await _form_kit(world, ["198.51.100.9"], kit=False)
+    good = mail(
+        in_reply_to=None,
+        subject=f"Re: abuse form ticket (ref {token})",
+        body="We have taken action on 198.51.100.7 and 198.51.100.8.\r\n",
+        extra={
+            "Authentication-Results": "mx.example.org; dkim=pass header.d=example.net; dmarc=pass header.from=example.net"
+        },
+    )
+    await poll(world, FakeMailbox({1: good}))
+    (row,) = await world.replies()
+    # The kit's reference is its first report's token: the reply is linked there ...
+    assert row.report_id == first and row.match_method == "token" and row.verified
+    await outcome.ensure_rows(world.factory)
+    await outcome.recompute(world.factory)
+    # ... and its outcome counts for every report submitted in the kit, not for another one.
+    for rid in (first, second):
+        out = await world.outcome(rid)
+        assert (out.auto_outcome, out.reply_count) == ("resolved", 1)
+    assert (await world.outcome(alone)).auto_outcome == "none"
+    # Nothing changed since: no report of the kit is a candidate again.
+    assert await outcome.recompute(world.factory) == 0
+    async with world.owner.connect() as conn:
+        linked = (
+            await conn.execute(
+                text("SELECT report_id, value FROM abuse_subject_outcomes ORDER BY report_id")
+            )
+        ).all()
+    assert [(r.report_id, r.value) for r in linked] == [
+        (first, "198.51.100.7"),
+        (second, "198.51.100.8"),
+    ]
+
+
+async def test_the_kit_id_is_set_once_when_a_form_report_is_sent(world: World) -> None:
+    ((rid, _),) = await _form_kit(world, ["198.51.100.7"])
+    async with world.api.connect() as conn:
+        with pytest.raises(DBAPIError, match="form_kit is set once"):
+            await conn.execute(
+                text("UPDATE abuse_reports SET form_kit = gen_random_uuid() WHERE id = :i"),
+                {"i": rid},
+            )
+
+
+async def test_a_reply_from_the_desk_of_a_form_kit_matches_by_its_domain(world: World) -> None:
+    """Two reports to one domain are ambiguous, unless they were submitted in one kit."""
+    await world.profile()
+    (first, _), (second, _) = await _form_kit(world, ["198.51.100.7", "198.51.100.8"])
+    plain = mail(in_reply_to=None, subject="Your abuse form ticket", body="Received.\r\n")
+    await poll(world, FakeMailbox({1: plain}))
+    (row,) = await world.replies()
+    assert row.report_id == first and row.match_method == "sender_domain"
+    await outcome.ensure_rows(world.factory)
+    await outcome.recompute(world.factory)
+    assert (await world.outcome(second)).reply_count == 1

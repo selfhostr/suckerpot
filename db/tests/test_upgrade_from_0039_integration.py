@@ -33,7 +33,7 @@ ENV: dict[str, str] = {
     "POSTGRES_ANALYZER_PASSWORD": "analyzer-test-password",
 }
 PRODUCTION = "0039"
-HEAD = "0040"
+HEAD = "0044"
 EVIDENCE = '{"subjects": []}'
 
 
