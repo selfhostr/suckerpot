@@ -385,6 +385,20 @@ async def test_the_hub_epoch_fence_survives_under_the_ingest_grants(
     assert await epochs.load() == {a: 2, b: 3, gone: 7}
     await epochs.save({a: 2, b: 3}, (a, b))  # a release dropped one key
     assert await epochs.load() == {a: 2, b: 3}
+    # The owner's way back (`cli hub-epochs reset`), one key or all.
+    env = {"NETWORK_HUB_URL": HUB_URL, "NETWORK_HUB_KEY": HUB_KEY}
+    shown, code = await cli.hub_epochs(factory, env)
+    assert code == 0 and shown["fence"] == 0 and len(shown["epochs"]) == 2
+    assert not any(e["pinned"] for e in shown["epochs"])
+    assert await cli.hub_epochs(factory, env, reset=True, key="bad") == (
+        {"reset": 0, "reason": "key_invalid"}, 2,
+    )  # fmt: skip
+    assert await cli.hub_epochs(factory, env, reset=True, key=a) == (
+        {"reset": 1, "restart": "ingest"}, 0,
+    )  # fmt: skip
+    assert await epochs.load() == {b: 3}
+    assert (await cli.hub_epochs(factory, env, reset=True))[0]["reset"] == 1
+    assert await epochs.load() == {}
     async with engine.begin() as conn:
         await conn.execute(text("DELETE FROM network_hub_epochs"))
 
@@ -418,6 +432,7 @@ async def test_the_status_document_names_the_hub_in_use(
     assert in_use == {
         "slot": "standby", "host": "hub2.example.org", "index": 2, "hubs": 2, "epoch": 2,
         "max_epoch": 2, "switches": 1, "switched_at": "2026-11-28T08:00:00+00:00",
+        "fence_unknown": False, "reported": [None, None],
     }  # fmt: skip
     one = {**ENV, "NETWORK_HUB_URL": HUB_URL, "NETWORK_HUB_KEY": HUB_KEY}
     single = (await cli.build_status(factory, one, now=NOW))["network"]["hub_in_use"]

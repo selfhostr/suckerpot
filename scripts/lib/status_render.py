@@ -24,7 +24,8 @@ The network shape (written by ingest/network/cli.py) is read defensively: every 
     hub {host, last_contact, signature_ok}, sent [{day, sources, links, files}],
     sessions_24h {sensor: n}, warnings [code], errors [code],
     report_effect {verdict, pairs, needed, seen_reported, seen_control, lo, hi, line} | null
-    hub_in_use {slot, host, index, hubs, epoch, max_epoch, switches, switched_at} | null  (M40)
+    hub_in_use {slot, host, index, hubs, epoch, max_epoch, switches, switched_at, fence_unknown,
+                reported [{host, state, epoch} | null]} | null  (M40)
     network {membership {desired, last_error, auto_retry}}   (older ingest images: no auto_retry)
 
 Prints the text report (or JSON with --json, or a few lines with --brief: the view of the menu and
@@ -563,8 +564,7 @@ def render_text(doc: dict[str, Any], info: dict[str, Any], now: datetime) -> str
             out.append(
                 f"  Hub contact: {'OK' if hub.get('signature_ok') else 'PROBLEM'}, {_ago(contact, now)} ({host}, {sig})"
             )
-        line = hub_in_use_line(in_use, now)
-        if line:
+        for line in hub_in_use_lines(in_use, now):
             out.append(f"  {line}")
         code = info["error_code"]
         if code and code not in QUIET_ERRORS:
@@ -639,14 +639,47 @@ def _host(value: Any) -> str:
     return text if ok else ""
 
 
-def hub_in_use_line(in_use: dict[str, Any], now: datetime) -> str:
-    """Which of several listed hubs the node uses (M40). Empty with one hub: the contact line
+REPORTED = {"active": "active", "standby": "standby", "limited": "rate-limited", "none": "no answer"}
+
+
+def _fence_lines(in_use: dict[str, Any]) -> list[str]:
+    """With no hub in use: the node's fence against what each hub said, so an owner can see that
+    the node refuses an active hub below its fence (and how to clear it, if that is intended)."""
+    fence = _n(in_use.get("max_epoch"))
+    unknown = in_use.get("fence_unknown") is True
+    told = []
+    below = False
+    for item in _list(in_use.get("reported")):
+        item = _dict(item)
+        host = _host(item.get("host"))
+        state = item.get("state")
+        if not host or state not in REPORTED:
+            continue
+        epoch = _n(item.get("epoch"))
+        told.append(f"{host} {REPORTED[state]}" + (f" epoch {epoch}" if state in ("active", "standby") else ""))
+        below = below or (state == "active" and epoch < fence)
+    head = "Fence: unknown (the stored epochs could not be read)" if unknown else f"Fence: epoch {fence}"
+    lines = [head + ("; hubs report: " + ", ".join(told) if told else "; no hub answered yet")]
+    if below:
+        lines.append(
+            "An active hub reports an epoch below this node's fence, so the node refuses it. If its "
+            "operators rebuilt it on purpose, clear the fence: just hub-epochs-reset "
+            "(see docs/network.md, When the hub is down)"
+        )
+    return lines
+
+
+def hub_in_use_lines(in_use: dict[str, Any], now: datetime) -> list[str]:
+    """Which of several listed hubs the node uses (M40). Nothing with one hub: the contact line
     already names it."""
     if _n(in_use.get("hubs")) < 2:
-        return ""
+        return []
     slot = in_use.get("slot")
     if slot not in ("primary", "standby"):
-        return "Hub in use: none right now (no listed hub proved it is active; it keeps trying)"
+        return [
+            "Hub in use: none right now (no listed hub proved it is active; it keeps trying)",
+            *_fence_lines(in_use),
+        ]
     host = _host(in_use.get("host")) or "?"
     epoch = _n(in_use.get("epoch"))
     switched = _when(in_use.get("switched_at"))
@@ -655,7 +688,7 @@ def hub_in_use_line(in_use: dict[str, Any], now: datetime) -> str:
         if switched is not None
         else "no switch since ingest started"
     )
-    return f"Hub in use: {slot} ({host}), epoch {epoch}, {since}"
+    return [f"Hub in use: {slot} ({host}), epoch {epoch}, {since}"]
 
 
 def _profile_line(cli: dict[str, Any]) -> str:

@@ -29,7 +29,9 @@ addresses (design M32 section 10).
        "hub_contact": {"last_at": "<UTC>"|null, "age_hours": float|null},
        "hub_in_use": {"slot": "primary|standby"|null, "host": str|null, "index": int|null,
                       "hubs": int, "epoch": int, "max_epoch": int, "switches": int,
-                      "switched_at": "<UTC>"|null}|null,   # M40: null until the worker ran
+                      "switched_at": "<UTC>"|null, "fence_unknown": bool,
+                      "reported": [{"host", "state": "active|standby|limited|none",
+                                    "epoch": int}|null]}|null,   # M40: null until the worker ran
        "own_address": {"state": "manual|learned|waiting", "waiting_days": int|null},
        "sent": [{"day", "status", "sources", "links", "c2", "files"}],   # newest first, <= 7
        "verify_reveals": {"enabled": bool, "last_7_days": int},
@@ -41,6 +43,9 @@ addresses (design M32 section 10).
 
 Flat keys for status.sh repeat ``country``, ``show_country``, ``profile_synced`` and
 ``hub_in_use``.
+
+``hub-epochs show`` prints the hub epoch fence (M40) per hub key; ``hub-epochs reset [--key K]``
+forgets it (after a hub was rebuilt on purpose with a lower epoch), then ingest must restart.
 
 ``update [--pseudonym NAME | --no-pseudonym] [--country CC | --no-country]
 [--show-country | --hide-country]`` changes the node name and the country of a node that is a
@@ -59,7 +64,9 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import logging
 import os
+import re
 import sys
 from collections.abc import Mapping, Sequence
 from datetime import UTC, date, datetime, timedelta
@@ -78,7 +85,7 @@ from ingest.abuse.selfterms import auto_confirm_enabled, parse_self_address
 
 from . import participant
 from .config import NetworkSettings
-from .store import SqlStore
+from .store import SqlHubEpochs, SqlStore
 from .verifier import SqlVerifyStore
 
 SCHEMA = 1
@@ -87,6 +94,10 @@ CONTACT_WARN_H = 26
 WAITING_WARN_DAYS = 2
 OWN_ADDRESS_FRESH_H = 72
 ERROR_CODES = frozenset({"hub_signature", "guard_failed"})
+REPORTED_STATES = frozenset({"active", "standby", "limited", "none"})
+HUB_KEY_TEXT = re.compile(r"[A-Za-z0-9_-]{43}")
+
+log = logging.getLogger("ingest.network.cli")
 
 
 def _iso(value: datetime | None) -> str | None:
@@ -189,6 +200,17 @@ def hub_in_use(detail: Mapping[str, Any], settings: NetworkSettings) -> dict[str
     if isinstance(raw_index, int) and not isinstance(raw_index, bool):
         index = raw_index if 1 <= raw_index <= len(hosts) else None
     switched = _parse_iso(raw.get("switched_at"))
+    reported: list[dict[str, Any] | None] = []
+    seen = raw.get("reported")
+    for i, host in enumerate(hosts):
+        item = seen[i] if isinstance(seen, list) and i < len(seen) else None
+        state = item.get("state") if isinstance(item, Mapping) else None
+        if state not in REPORTED_STATES:
+            reported.append(None)  # not probed since ingest started
+            continue
+        epoch = item.get("epoch") if isinstance(item, Mapping) else 0
+        ok = isinstance(epoch, int) and not isinstance(epoch, bool) and epoch >= 0
+        reported.append({"host": host, "state": state, "epoch": epoch if ok else 0})
     return {
         "slot": None if index is None else ("primary" if index == 1 else "standby"),
         "host": None if index is None else hosts[index - 1],
@@ -198,6 +220,8 @@ def hub_in_use(detail: Mapping[str, Any], settings: NetworkSettings) -> dict[str
         "max_epoch": num("max_epoch"),
         "switches": num("switches"),
         "switched_at": _iso(switched),
+        "fence_unknown": raw.get("fence_unknown") is True,
+        "reported": reported,
     }
 
 
@@ -505,6 +529,38 @@ async def update(
     return {"updated": True, "state": m.state, "changed": changed}, 0
 
 
+async def hub_epochs(
+    factory: async_sessionmaker[AsyncSession],
+    env: Mapping[str, str],
+    *,
+    reset: bool = False,
+    key: str | None = None,
+) -> tuple[dict[str, Any], int]:
+    """``hub-epochs [show | reset [--key K]]``: the node-side hub epoch fence (M40).
+
+    ``reset`` forgets the highest epoch seen (for every key, or one): only after a hub was rebuilt
+    on purpose with a lower epoch and its operators said so. Restart ingest afterwards (the running
+    worker keeps its fence in memory until then); ``just hub-epochs-reset`` does both. Public values
+    only: hub keys and counters."""
+    store = SqlHubEpochs(factory)
+    settings = settings_of(env)
+    pinned = set(settings.hub_keys) if settings is not None and settings.hub_configured else set()
+    if reset:
+        if key is not None and not HUB_KEY_TEXT.fullmatch(key):
+            return {"reset": 0, "reason": "key_invalid"}, 2
+        removed = await store.reset(key)
+        log.warning("network hub epoch fence reset by the owner (%d row(s))", removed)
+        return {"reset": removed, "restart": "ingest"}, 0 if removed or key is None else 1
+    rows = await store.rows()
+    return {
+        "epochs": [
+            {"hub_key": k, "epoch": e, "seen_at": _iso(at), "pinned": k in pinned}
+            for k, e, at in rows
+        ],
+        "fence": max((e for k, e, _ in rows if k in pinned), default=0),
+    }, 0
+
+
 async def _run(args: argparse.Namespace, env: Mapping[str, str]) -> int:
     engine = create_engine()
     try:
@@ -514,6 +570,10 @@ async def _run(args: argparse.Namespace, env: Mapping[str, str]) -> int:
             code = 0
         elif args.command == "leave":
             doc, code = await leave(factory), 0
+        elif args.command == "hub-epochs":
+            doc, code = await hub_epochs(
+                factory, env, reset=args.action == "reset", key=getattr(args, "key", None)
+            )
         elif args.command == "update":
             doc, code = await update(
                 factory,
@@ -537,6 +597,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     status.add_argument("--json", action="store_true", help="accepted for clarity (always JSON)")
     status.add_argument("--last-batch", action="store_true", help="include the last batch body")
     sub.add_parser("leave", help="leave the network (the worker wipes and tells the hub)")
+    he = sub.add_parser("hub-epochs", help="show or reset the hub epoch fence (M40)")
+    hes = he.add_subparsers(dest="action", required=True)
+    hes.add_parser("show", help="the highest epoch seen per hub key")
+    hr = hes.add_parser(
+        "reset", help="forget the fence (after a hub was rebuilt on purpose); restart ingest after"
+    )
+    hr.add_argument("--key", help="only this hub key (default: every key)")
     join_p = sub.add_parser("join", help="participant mode: agree again after a leave")
     join_p.add_argument("--pseudonym", help="a new pseudonym (a member keeps its membership)")
     upd = sub.add_parser("update", help="change the node name and the country of a member")

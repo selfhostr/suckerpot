@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import random
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -46,6 +47,12 @@ RETURN_MAX_S: Final = 2 * 3600.0
 FLAP_WINDOW_S: Final = 3600.0
 RESELECT_FIRST_S: Final = 60.0
 RESELECT_MAX_S: Final = 30 * 60.0
+# When the only answers were rate-limited probes, the hubs are probably fine and busy (a fleet
+# restarting behind one VPN exit): ask again sooner than after a real outage.
+RESELECT_LIMITED_MAX_S: Final = 5 * 60.0
+# The first probe round after a restart waits a random 0 to 60 s, so a fleet that restarts at
+# once (an update) spreads its probes over the role-probe bucket (120 a minute per address).
+START_JITTER_S: Final = 60.0
 SCAN_FIRST_S: Final = 5 * 60.0
 SCAN_EVERY_S: Final = 6 * 3600.0
 
@@ -88,6 +95,8 @@ class HubRouter:
         *,
         clock: Callable[[], float] = time.monotonic,
         wall: Callable[[], float] = time.time,
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        rng: random.Random | None = None,
     ):
         if not urls:
             raise ValueError("no hub configured")
@@ -95,12 +104,17 @@ class HubRouter:
         self.hosts = tuple((urlsplit(u).hostname or "").lower() for u in urls)
         self._clock = clock
         self._wall = wall
+        self._sleep = sleep
+        self._rng = rng or random.Random()  # noqa: S311 (spreading load, not a secret)
+        self._jitter_due = False  # the first probe round after a restart waits a little
+        self.fence_unknown = False  # the stored fence could not be read: never choose blindly
+        self.last_views: list[dict[str, object] | None] = [None] * len(urls)
         self._lock = asyncio.Lock()
         # The persistent fence: highest epoch per pinned hub key, and what is not saved yet.
         self._store: EpochStore | None = None
         self._pinned: tuple[str, ...] = ()
         self.key_epochs: dict[str, int] = {}
-        self._dirty = False
+        self._dirty: set[str] = set()
         self.restored = False
         self.switched_at: float | None = None  # wall clock of the last change of hub
         self._last_used: int | None = None  # the hub of the last call (kept through an outage)
@@ -148,10 +162,12 @@ class HubRouter:
                 except Exception as exc:
                     # Unknown fence: check every hub before the first call rather than guess.
                     log.warning("network hub epochs not loaded (%s)", type(exc).__name__)
+                    self.fence_unknown = True
                     if self._last_used is None:
                         self._verify_start()
                     return  # tried again at the next cycle
             self.restored = True
+            self.fence_unknown = False
             for key, epoch in loaded.items():
                 if key in self._pinned and epoch > self.key_epochs.get(key, 0):
                     self.key_epochs[key] = epoch
@@ -167,6 +183,7 @@ class HubRouter:
         rate-limited probe cannot keep it either."""
         if self.current == 0 and self.epoch == 0 and self._last_used is None:
             self.current = None
+            self._jitter_due = True
         self._reselect = True
         self._reselect_at = 0.0
 
@@ -182,6 +199,9 @@ class HubRouter:
             "max_epoch": self.max_epoch,
             "switches": self.switches,
             "switched_at": self.switched_at,
+            "fence_unknown": self.fence_unknown,
+            # What each listed hub said at its last probe, so a node that is fenced out can see it.
+            "reported": list(self.last_views),
         }
 
     async def base(self, probe: Probe) -> str:
@@ -193,6 +213,10 @@ class HubRouter:
             if self._reselect or self.current is None:
                 if now < self._reselect_at:
                     raise NoActiveHub("no_active_hub")
+                if self._jitter_due:
+                    self._jitter_due = False
+                    await self._sleep(self._rng.uniform(0.0, START_JITTER_S))
+                    now = self._clock()
                 await self._select(probe, now)
             elif now >= self._scan_at:
                 await self._scan(probe, now)
@@ -226,28 +250,45 @@ class HubRouter:
             self.max_epoch = view.epoch
         if view.key is not None and view.epoch > self.key_epochs.get(view.key, 0):
             self.key_epochs[view.key] = view.epoch
-            self._dirty = True
+            self._dirty.add(view.key)
 
     async def _flush(self) -> None:
         """Save a raised fence. A failure keeps it in memory and tries again at the next call."""
         if not self._dirty or self._store is None:
             return
         try:
-            await self._store.save(dict(self.key_epochs), self._pinned)
+            # Only the raised keys: a row the owner reset stays reset until a hub raises it again.
+            raised = {k: self.key_epochs[k] for k in sorted(self._dirty)}
+            await self._store.save(raised, self._pinned)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
             log.warning("network hub epochs not saved (%s)", type(exc).__name__)
             return
-        self._dirty = False
+        self._dirty.clear()
 
     async def _probe_all(self, probe: Probe) -> list[HubView | None]:
         views: list[HubView | None] = []
         for url in self.urls:
-            view = await _safe(probe, url)
-            self._see(view)
-            views.append(view)
+            views.append(await self._probe_one(probe, url))
         return views
+
+    async def _probe_one(self, probe: Probe, url: str) -> HubView | None:
+        view = await _safe(probe, url)
+        self._see(view)
+        i = self.urls.index(url)
+        if view is None:
+            state = "none"
+        elif view.limited:
+            state = "limited"
+        else:
+            state = "active" if view.active else "standby"
+        self.last_views[i] = {
+            "host": self.hosts[i],
+            "state": state,
+            "epoch": view.epoch if view else 0,
+        }
+        return view
 
     def _fresh(self, views: list[HubView | None]) -> list[int]:
         """Active hubs not behind the highest epoch seen, in list order."""
@@ -266,14 +307,21 @@ class HubRouter:
             await self._flush()
             limited = [i for i, v in enumerate(views) if v is not None and v.limited]
             # A rate-limited probe says nothing: keep the hub (the next failure asks again). With
-            # no hub in use, take a rate-limited one blindly only while no epoch is known.
-            if limited and (previous is not None or self.max_epoch == 0):
+            # no hub in use, take a rate-limited one blindly only while the fence is known to be
+            # empty (no epoch seen, and the stored fence was read).
+            blind_ok = self.max_epoch == 0 and not self.fence_unknown
+            if limited and (previous is not None or blind_ok):
                 self._reselect = False
                 self.current = previous if previous is not None else limited[0]
                 return
             self.current = None
             self._reselect = True
-            self._reselect_at = now + self._reselect_backoff
+            wait = self._reselect_backoff
+            if limited and all(v is None or v.limited for v in views):
+                # Only rate limits (and unreachable hubs): busy, not down. Retry within 5 minutes,
+                # spread a little so a fleet does not come back in step.
+                wait = min(wait, RESELECT_LIMITED_MAX_S) * self._rng.uniform(0.8, 1.2)
+            self._reselect_at = now + wait
             self._reselect_backoff = min(self._reselect_backoff * 2, RESELECT_MAX_S)
             raise NoActiveHub("no_active_hub")
         self._reselect = False
@@ -304,8 +352,7 @@ class HubRouter:
     async def _try_return(self, probe: Probe, now: float) -> None:
         assert self.current is not None  # noqa: S101
         for i in range(self.current):
-            view = await _safe(probe, self.urls[i])
-            self._see(view)
+            view = await self._probe_one(probe, self.urls[i])
             if (
                 view is not None
                 and view.active

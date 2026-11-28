@@ -393,3 +393,22 @@ class SqlHubEpochs:
                 text("DELETE FROM network_hub_epochs WHERE NOT (hub_key = ANY(:keys))"),
                 {"keys": list(pinned)},
             )
+
+    async def rows(self) -> list[tuple[str, int, datetime]]:
+        async with self.factory() as session:
+            rows = await session.execute(
+                text("SELECT hub_key, epoch, seen_at FROM network_hub_epochs ORDER BY hub_key")
+            )
+            return [(r.hub_key, int(r.epoch), r.seen_at) for r in rows]
+
+    async def reset(self, key: str | None = None) -> int:
+        """Forget the fence (every key, or one): the owner's way back after a hub was rebuilt on
+        purpose with a lower epoch. Returns the number of rows removed."""
+        async with self.factory() as session, session.begin():
+            if key is None:
+                res = await session.execute(text("DELETE FROM network_hub_epochs"))
+            else:
+                res = await session.execute(
+                    text("DELETE FROM network_hub_epochs WHERE hub_key = :k"), {"k": key}
+                )
+            return int(getattr(res, "rowcount", 0) or 0)

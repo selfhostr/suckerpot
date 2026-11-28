@@ -20,9 +20,11 @@ from ingest.network.config import NetworkSettings
 from ingest.network.router import (
     FLAP_WINDOW_S,
     LIMITED,
+    RESELECT_LIMITED_MAX_S,
     RETURN_FIRST_S,
     SCAN_EVERY_S,
     SCAN_FIRST_S,
+    START_JITTER_S,
     HubRouter,
     HubView,
     NoActiveHub,
@@ -48,6 +50,7 @@ class Hub:
     epoch: int = 1
     up: bool = True
     key_override: bytes | None = None  # sign with a key nobody pinned
+    claim_key: str | None = None  # name this key as hub_key in /v1/info (not the signing one)
     calls: list[str] = field(default_factory=list)
 
 
@@ -68,7 +71,7 @@ class Net:
         if target.startswith("/v1/info"):
             body: dict[str, Any] = {
                 "protocols": ["spn/1"],
-                "hub_key": KEYS[host],
+                "hub_key": hub.claim_key or KEYS[host],
                 "pow": {"algorithm": "sha256-leading-zero-bits", "difficulty": 8},
                 "limits": dict.fromkeys(
                     (
@@ -135,9 +138,16 @@ def two_hub_settings(**kw: Any) -> NetworkSettings:
     return NetworkSettings.from_env(env)
 
 
+async def no_sleep(seconds: float) -> None:
+    SLEPT.append(seconds)
+
+
+SLEPT: list[float] = []
+
+
 def make(net: Net, clock: Clock, s: NetworkSettings | None = None) -> HubClient:
     s = s or two_hub_settings()
-    router = HubRouter(s.hub_urls, clock=clock)
+    router = HubRouter(s.hub_urls, clock=clock, sleep=no_sleep)
     return HubClient(
         s, ident.generate(), gate=FakeGate(),  # type: ignore[arg-type]
         client=httpx.AsyncClient(transport=httpx.MockTransport(net.handle)), router=router,
@@ -528,7 +538,7 @@ async def test_a_fence_that_cannot_be_loaded_means_probing_first() -> None:
 
 async def test_a_saving_failure_keeps_the_fence_in_memory_and_retries() -> None:
     clock = Clock()
-    router = HubRouter((PRIMARY, STANDBY), clock=clock)
+    router = HubRouter((PRIMARY, STANDBY), clock=clock, sleep=no_sleep)
     store = Epochs()
     calls = {"n": 0}
     real_save = store.save
@@ -551,7 +561,7 @@ async def test_a_saving_failure_keeps_the_fence_in_memory_and_retries() -> None:
 
 async def test_with_a_known_epoch_a_rate_limited_probe_is_not_a_blind_choice() -> None:
     clock = Clock()
-    router = HubRouter((PRIMARY, STANDBY), clock=clock)
+    router = HubRouter((PRIMARY, STANDBY), clock=clock, sleep=no_sleep)
     await router.restore(Epochs({KEYS["hub2.example.org"]: 2}), tuple(KEYS.values()))
 
     async def limited(url: str) -> HubView | None:
@@ -577,7 +587,11 @@ async def test_the_snapshot_names_the_hub_in_use_and_the_last_switch() -> None:
     assert snap == {
         "index": 2, "slot": "standby", "host": "hub2.example.org",
         "hosts": ["hub.example.org", "hub2.example.org"], "epoch": 2, "max_epoch": 2,
-        "switches": 1, "switched_at": 1_764_320_000.0,
+        "switches": 1, "switched_at": 1_764_320_000.0, "fence_unknown": False,
+        "reported": [
+            {"host": "hub.example.org", "state": "none", "epoch": 0},
+            {"host": "hub2.example.org", "state": "active", "epoch": 2},
+        ],
     }  # fmt: skip
 
 
@@ -596,9 +610,93 @@ def test_the_status_command_checks_the_hub_in_use_it_prints() -> None:
     assert hub_in_use({"hub_router": good}, s) == {
         "slot": "standby", "host": "hub2.example.org", "index": 2, "hubs": 2, "epoch": 2,
         "max_epoch": 2, "switches": 1, "switched_at": "2026-11-28T08:00:00+00:00",
+        "fence_unknown": False, "reported": [None, None],
     }  # fmt: skip
     odd = {"index": True, "epoch": -1, "switches": "x", "switched_at": 5, "host": "evil"}
     assert hub_in_use({"hub_router": odd}, s) == {
         "slot": None, "host": None, "index": None, "hubs": 2, "epoch": 0, "max_epoch": 0,
-        "switches": 0, "switched_at": None,
+        "switches": 0, "switched_at": None, "fence_unknown": False, "reported": [None, None],
     }  # fmt: skip
+
+
+# -- security review follow-ups ----------------------------------------------------------------
+
+
+async def test_an_answer_signed_by_one_key_cannot_raise_the_fence_of_another() -> None:
+    """A (leaked) pinned key A signs an answer that names hub_key B with a huge epoch: the answer
+    is ignored, B's row is never raised, and the fence does not move."""
+    net, clock = Net(), Clock()
+    evil = net.hubs["hub2.example.org"]
+    evil.role, evil.epoch, evil.claim_key = "active", 2**31 - 1, KEYS["hub.example.org"]
+    store = Epochs({KEYS["hub.example.org"]: 1})
+    client = make(net, clock)
+    await client.router.restore(store, client.settings.hub_keys)
+    await client.node()
+    assert client.router.index == 0 and client.router.max_epoch == 1
+    assert store.rows == {KEYS["hub.example.org"]: 1}
+    assert client.router.last_views[1] == {"host": "hub2.example.org", "state": "none", "epoch": 0}
+
+
+async def test_an_unreadable_fence_never_takes_a_rate_limited_hub_blindly() -> None:
+    clock = Clock()
+    router = HubRouter((PRIMARY, STANDBY), clock=clock, sleep=no_sleep)
+    await router.restore(Epochs(broken=True), tuple(KEYS.values()))
+    assert router.fence_unknown and router.max_epoch == 0
+
+    async def limited(url: str) -> HubView | None:
+        raise ProbeLimited("rate_limited")
+
+    with pytest.raises(NoActiveHub):
+        await router.base(limited)
+    assert router.snapshot()["fence_unknown"] is True
+
+
+async def test_rate_limits_alone_retry_within_five_minutes_and_the_start_is_spread() -> None:
+    clock = Clock()
+    SLEPT.clear()
+    router = HubRouter((PRIMARY, STANDBY), clock=clock, sleep=no_sleep)
+    await router.restore(Epochs({KEYS["hub2.example.org"]: 2}), tuple(KEYS.values()))
+
+    async def limited(url: str) -> HubView | None:
+        raise ProbeLimited("rate_limited")
+
+    for _ in range(8):  # the doubling backoff would reach 30 minutes; rate limits stop at ~5
+        with pytest.raises(NoActiveHub):
+            await router.base(limited)
+        assert router._reselect_at - clock.t <= RESELECT_LIMITED_MAX_S * 1.2
+        clock.t = router._reselect_at
+    assert len(SLEPT) == 1 and 0.0 <= SLEPT[0] <= START_JITTER_S  # only the first round waits
+    reported = router.snapshot()["reported"]
+    assert reported == [
+        {"host": "hub.example.org", "state": "limited", "epoch": 0},
+        {"host": "hub2.example.org", "state": "limited", "epoch": 0},
+    ]
+
+
+async def test_only_raised_keys_are_saved() -> None:
+    """A row the owner reset is not written back by a later save of another key."""
+    clock = Clock()
+    router = HubRouter((PRIMARY, STANDBY), clock=clock, sleep=no_sleep)
+    store = Epochs({KEYS["hub.example.org"]: 1, KEYS["hub2.example.org"]: 1})
+    await router.restore(store, tuple(KEYS.values()))
+    store.rows.pop(KEYS["hub.example.org"])  # `cli hub-epochs reset --key` while ingest runs
+    probes = Probes(
+        hub=HubView(False, 1, key=KEYS["hub.example.org"]),
+        hub2=HubView(True, 2, key=KEYS["hub2.example.org"]),
+    )
+    assert await router.base(probes) == STANDBY
+    assert store.saves[-1][0] == {KEYS["hub2.example.org"]: 2}
+    assert store.rows == {KEYS["hub2.example.org"]: 2}
+
+
+def test_the_status_command_passes_what_each_hub_reported() -> None:
+    from ingest.network.cli import hub_in_use
+
+    raw = {
+        "index": None, "epoch": 0, "max_epoch": 3, "fence_unknown": False,
+        "reported": [{"host": "x", "state": "active", "epoch": 2}, {"state": "weird"}, "junk"],
+    }  # fmt: skip
+    out = hub_in_use({"hub_router": raw}, two_hub_settings())
+    assert out is not None and out["slot"] is None and out["max_epoch"] == 3
+    assert out["reported"] == [{"host": "hub.example.org", "state": "active", "epoch": 2}, None]
+    assert out["fence_unknown"] is False

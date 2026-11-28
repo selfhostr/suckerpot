@@ -839,3 +839,26 @@ def test_one_hub_adds_no_hub_in_use_line() -> None:
     odd = _in_use(host="hub.example.org\x1b[31m")
     _, out = _render({"cli_raw": json.dumps(member_cli(hub_in_use=odd))})
     assert "\x1b" not in out and "Hub in use: primary (?)" in out
+
+
+def test_a_node_fenced_out_sees_its_fence_and_what_the_hubs_report() -> None:
+    """Security review of M40: with no hub in use, the fence and each hub's answer are shown, with
+    the way out when an active hub is below the fence. Never an exit code change by itself."""
+    fenced = _in_use(
+        slot=None, host=None, index=None, max_epoch=3,
+        reported=[
+            {"host": "hub.example.org", "state": "active", "epoch": 2},
+            {"host": "hub2.example.org", "state": "limited", "epoch": 0},
+        ],
+    )  # fmt: skip
+    rc, out = _render({"cli_raw": json.dumps(member_cli(hub_in_use=fenced))})
+    assert rc == 0, out
+    assert (
+        "Fence: epoch 3; hubs report: hub.example.org active epoch 2, hub2.example.org rate-limited"
+        in out
+    )
+    assert "just hub-epochs-reset" in out
+    unknown = _in_use(slot=None, host=None, index=None, fence_unknown=True, reported=[None, None])
+    _, out = _render({"cli_raw": json.dumps(member_cli(hub_in_use=unknown))})
+    assert "Fence: unknown (the stored epochs could not be read); no hub answered yet" in out
+    assert "hub-epochs-reset" not in out
