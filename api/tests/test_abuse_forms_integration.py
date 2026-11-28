@@ -353,6 +353,80 @@ async def test_today_counts_the_form_queue(client: httpx.AsyncClient, lenient: N
     assert (await client.get("/api/v1/today")).json()["form_queue"] is None
 
 
+OTHER_ID = uuid.UUID("66666666-6666-4666-8666-666666666666")
+OTHER_SOURCE = "198.51.100.41"
+
+
+async def seed_other_mailbox() -> int:
+    """A form report of this week for a second abuse mailbox of the same provider
+    (``abuse@example.com``, a new recipient)."""
+    rec = await run(
+        "INSERT INTO abuse_recipients (mailbox, source, form_only, form_source) "
+        "VALUES ('abuse@example.com', 'rdap', true, 'manual') RETURNING id"
+    )
+    ev = evidence("id")
+    sub = ev["subjects"][0] | {"kind": "attack_source", "value": OTHER_SOURCE}
+    sub["activities"][0]["src_ip"] = OTHER_SOURCE
+    ev["kind"] = "digest"
+    ev["subjects"] = [sub]
+    rows = await run(
+        "INSERT INTO abuse_reports (public_id, id_seed, recipient_id, kind, status, demo, "
+        "window_start, window_end, subject_count, evidence, content_sha256, guard_ok, channel, "
+        "week) VALUES (:p, gen_random_uuid(), :rec, 'digest', 'draft', false, :t, :t, 1, "
+        "CAST(:e AS jsonb), 'z', true, 'form', :w) RETURNING id",
+        p=OTHER_ID,
+        rec=int(rec[0][0]),
+        t=NOW,
+        e=json.dumps(ev),
+        w=MONDAY,
+    )
+    report = int(rows[0][0])
+    await run(
+        "INSERT INTO abuse_report_subjects (report_id, kind, subject_type, value, first_ts, "
+        "last_ts, sessions, events, xarf_id) VALUES (:r, 'attack_source', 'ip', :v, :f, :f, "
+        "1, 3, gen_random_uuid())",
+        r=report,
+        v=OTHER_SOURCE,
+        f=NOW - timedelta(hours=3),
+    )
+    return report
+
+
+def two_mailbox_directory() -> Any:
+    """One directory provider that answers at both ``example.net`` and ``example.com``."""
+    entry = {
+        "id": "example-net",
+        "provider": "Example Net",
+        "match": {"mailbox_domains": ["example.net", "example.com"]},
+        "official_domains": ["example.net", "example.com"],
+        "form_url": "https://www.example.net/abuse",
+        "accepts_mail": False,
+        "source": "https://www.example.net/legal",
+        "verified_on": "2026-11-01",
+    }
+    return validate({"schema": SCHEMA, "entries": [entry]}, date(2026, 11, 22))
+
+
+async def test_today_counts_providers_as_the_queue_groups_its_cards(
+    client: httpx.AsyncClient, lenient: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await set_intro(client)
+    await seed_form()
+    await seed_other_mailbox()
+    # Without a directory entry, two mailboxes are two desks: two cards, two providers.
+    assert len((await client.get("/api/v1/abuse/forms")).json()["items"]) == 2
+    body = (await client.get("/api/v1/today")).json()
+    assert body["form_queue"] == {"reports": 2, "providers": 2}
+    # One directory provider behind both mailboxes: one card, and Today says one provider.
+    d = two_mailbox_directory()
+    monkeypatch.setattr(forms_mod, "directory", lambda: d)
+    assert len((await client.get("/api/v1/abuse/forms")).json()["items"]) == 1
+    body = (await client.get("/api/v1/today")).json()
+    assert body["form_queue"] == {"reports": 2, "providers": 1}
+    card = next(c for c in body["cards"] if c["id"] == "forms")
+    assert card["sentence"].startswith("2 reports to submit by web form, for 1 provider.")
+
+
 async def test_a_demo_form_report_is_not_counted(client: httpx.AsyncClient) -> None:
     await seed_form(demo=True)
     body = (await client.get("/api/v1/today")).json()

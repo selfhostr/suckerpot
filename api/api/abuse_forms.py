@@ -38,6 +38,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import func, select, text, update
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
+from suckerpot_db.form_queue import FormQueueCount, FormQueueRow, form_queue_count
 from suckerpot_db.models import (
     AbuseRecipientRow,
     AbuseReportRow,
@@ -56,6 +57,7 @@ from suckerpot_reporting.forms import (
     guard_kit,
     in_domains,
     merge_evidence,
+    provider_key,
     url_problem,
 )
 
@@ -63,8 +65,6 @@ from api import audit as audit_db
 from api.abuse import (
     GuardOut,
     RecipientOut,
-    _asns_of,
-    _domain_of,
     _load,
     _recipient_out,
     own_domains,
@@ -246,8 +246,27 @@ def _no_store(model: BaseModel, status: int = 200) -> Response:
 
 def entry_of(rec: AbuseRecipientRow, asns: list[int | None]) -> FormEntry | None:
     """The directory entry of a recipient: the one that routed it, else by mailbox and ASN."""
-    d = directory()
-    return d.by_id(rec.form_entry) or d.match(_domain_of(rec.override_mailbox or rec.mailbox), asns)
+    return directory().entry_for(rec.form_entry, rec.override_mailbox or rec.mailbox, asns)
+
+
+def _report_asns(evidence: dict[str, object]) -> list[int | None]:
+    """The ASNs of a stored report's subjects (``FORM_QUEUE_ROWS_SQL`` reads the same)."""
+    subjects = evidence.get("subjects") if isinstance(evidence, dict) else None
+    return [
+        s["asn"]
+        for s in (subjects if isinstance(subjects, list) else [])
+        if isinstance(s, dict) and isinstance(s.get("asn"), int) and s["asn"] >= 0
+    ]
+
+
+def _queue_provider(row: FormQueueRow) -> str:
+    return directory().provider_of(row.recipient_id, row.form_entry, row.mailbox, row.asns)
+
+
+async def queue_count(db: AsyncSession) -> FormQueueCount:
+    """The form reports still to submit and their providers, grouped as the queue's cards (the
+    Today page shows it)."""
+    return await form_queue_count(db, _queue_provider)
 
 
 def _host(url: str) -> str:
@@ -307,7 +326,7 @@ class Member:
     def provider_key(self) -> str:
         """Reports of one directory entry share a kit (several mailboxes of one provider); a
         desk the directory does not know is its own provider."""
-        return f"entry:{self.entry.id}" if self.entry is not None else f"recipient:{self.rec.id}"
+        return provider_key(self.entry, self.rec.id)
 
 
 def group_members(members: Sequence[Member]) -> list[list[Member]]:
@@ -365,8 +384,7 @@ async def _members(db: AsyncSession) -> list[Member]:
         n, stale = counts.get(row.id, (0, 0))
         if n == 0:
             continue
-        asns: list[int | None] = [a.asn for a in _asns_of(row.evidence)]
-        out.append(Member(row, rec, n, stale, entry_of(rec, asns)))
+        out.append(Member(row, rec, n, stale, entry_of(rec, _report_asns(row.evidence))))
     return out
 
 

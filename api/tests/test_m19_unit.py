@@ -215,7 +215,7 @@ async def test_only_an_admin_gets_the_form_queue(
 
     monkeypatch.setattr(today, "current_principal", who)
     monkeypatch.setattr(today, "build_today", build)
-    monkeypatch.setattr(today, "form_queue_count", count)
+    monkeypatch.setattr(today, "queue_count", count)
     request: Any = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace()))
     for _ in range(2):  # the second answer comes from the cache: the count is still added
         body = await today.today(request, db=None, include_benign=False)  # type: ignore[arg-type]

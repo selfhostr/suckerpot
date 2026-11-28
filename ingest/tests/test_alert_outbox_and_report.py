@@ -147,3 +147,31 @@ def test_an_empty_form_queue_says_nothing() -> None:
     old = make_summary()
     del old["form_queue"]
     assert len(alert_facts(old)) == 5
+
+
+def test_the_weekly_count_groups_providers_like_the_form_queue(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from suckerpot_db.form_queue import FormQueueRow, count_rows
+    from suckerpot_reporting.forms import SCHEMA, validate
+
+    from ingest.reports import build
+
+    entry = {
+        "id": "example-net",
+        "provider": "Example Net",
+        "match": {"mailbox_domains": ["example.net", "example.com"]},
+        "official_domains": ["example.net", "example.com"],
+        "form_url": "https://www.example.net/abuse",
+        "accepts_mail": False,
+        "source": "https://www.example.net/legal",
+        "verified_on": "2026-11-01",
+    }
+    d = validate({"schema": SCHEMA, "entries": [entry]}, date(2026, 11, 22))
+    monkeypatch.setattr(build, "directory", lambda: d)
+    rows = [
+        FormQueueRow(1, 10, None, "abuse@example.net", ()),
+        FormQueueRow(2, 11, None, "abuse@example.com", ()),
+        FormQueueRow(3, 12, None, "abuse@example.org", ()),
+    ]
+    assert count_rows(rows, build._queue_provider) == FormQueueCount(reports=3, providers=2)
