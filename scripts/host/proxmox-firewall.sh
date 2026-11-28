@@ -36,6 +36,17 @@
 #                      example a cloudflared VM (address or CIDR, repeat it)
 #   --private-from-admin
 #                      the admin network may reach the private ports too
+#   --role ROLE        all (default: one VM runs the whole node), or the VM's part of a split
+#                      node (M39, docs/deployment.md "Split across two hosts"): sensors or core.
+#                      core and sensors need --link-peer; sensors also needs --vm-addr. Role all
+#                      writes exactly what it always did
+#   --link-peer ADDR   with --role: an address of the other VM of the split node (on the sensors
+#                      VM: the core's; on the core: the sensors VM's). One IPv4 or IPv6 address;
+#                      repeat it for EVERY address that VM has, IPv6 included: the rules below
+#                      only know the addresses listed here
+#   --link-port N      with --role: the WireGuard UDP port the core listens on (default 51820)
+#   --open-out         with --role sensors: keep policy_out ACCEPT (the strict outbound policy
+#                      below is the default for the sensors VM)
 #   --apply            write the file (needs root on a Proxmox node). Default is a dry run
 #   --replace          with --apply: also drop rules and options this script did not generate
 #   --set-nic-firewall with --apply: run `qm set` to put firewall=1 on the VM's NICs that lack
@@ -65,6 +76,25 @@
 #              4. IN ACCEPT admin-from to the admin port, then IN DROP of the admin port
 #              5. for each --private-port: IN ACCEPT from the tunnel host(s) (and the admin
 #                 network with --private-from-admin), then IN DROP of that port
+#   Split node (--role). Both roles also write the options dhcp: 1 and ndp: 1, so a DROP policy
+#   keeps DHCP and IPv6 neighbour discovery working.
+#     sensors  --vm-addr is required: the VM may only send from its own addresses. Before the
+#              private-range drops: OUT ACCEPT of udp to each --link-peer on --link-port (the
+#              WireGuard tunnel), then OUT DROP of everything else to each --link-peer, whatever
+#              the address family. Unless --open-out: policy_out DROP, with, after the private-range
+#              drops, OUT ACCEPT of NTP (udp 123, also to the gateway before the drops), HTTPS
+#              (tcp 443: images, git, Sigstore, OS updates) and HTTP (tcp 80: OS package mirrors)
+#              to the internet. Everything else new from the VM is dropped. Answers to the
+#              connections attackers open are established traffic and pass
+#     core     policy_in DROP: only what is accepted below reaches the core (the admin port, the
+#              private ports, WireGuard from the sensors VM). First: OUT DROP to each --link-peer
+#              (the core never opens a connection to the sensors VM; the replies of the tunnel are
+#              established traffic, which Proxmox accepts before these rules, so the sensors VM
+#              must be the side that initiates: Endpoint and PersistentKeepalive in its WireGuard
+#              settings). Before the admin rules: IN ACCEPT of udp from each --link-peer on
+#              --link-port, then IN DROP of everything else from it, so the listed addresses
+#              reach neither the admin SSH nor a private port, even when --admin-from or
+#              --private-from covers them
 #   [IPSET ipfilter-<nic>]  with --vm-addr: the addresses of the VM; it filters that NIC
 #
 # Safety: a dry run changes nothing. --apply backs the current file up to
@@ -302,6 +332,10 @@ vm_nic=""
 private_ports=()
 private_from=()
 private_from_admin=0
+role=""
+link_peers=()
+link_port=""
+open_out=0
 apply=0
 replace=0
 set_nic=0
@@ -312,7 +346,7 @@ once() { [ -z "$2" ] || bad "$1 was given twice"; }
 
 while [ "$#" -gt 0 ]; do
   case $1 in
-    --vmid | --gateway | --admin-port | --admin-from | --allow-out | --private-port | --private-from | --vm-addr | --vm-nic | --dns)
+    --vmid | --gateway | --admin-port | --admin-from | --allow-out | --private-port | --private-from | --vm-addr | --vm-nic | --dns | --role | --link-peer | --link-port)
       need_value "$@"
       case $1 in
         --vmid) once "$1" "$vmid" && vmid=$2 ;;
@@ -320,6 +354,9 @@ while [ "$#" -gt 0 ]; do
         --admin-port) once "$1" "$admin_port" && admin_port=$2 ;;
         --admin-from) once "$1" "$admin_from" && admin_from=$2 ;;
         --vm-nic) once "$1" "$vm_nic" && vm_nic=$2 ;;
+        --role) once "$1" "$role" && role=$2 ;;
+        --link-peer) link_peers+=("$2") ;;
+        --link-port) once "$1" "$link_port" && link_port=$2 ;;
         --allow-out) allow_out+=("$2") ;;
         --dns) dns_hosts+=("$2") ;;
         --vm-addr) vm_addrs+=("$2") ;;
@@ -334,6 +371,10 @@ while [ "$#" -gt 0 ]; do
       ;;
     --gateway-all)
       gateway_all=1
+      shift
+      ;;
+    --open-out)
+      open_out=1
       shift
       ;;
     --apply)
@@ -369,7 +410,8 @@ fi
 valid_vmid "$vmid" || bad "--vmid must be a whole number, 100 or more"
 
 if [ "$undo" = 1 ]; then
-  { [ -z "$gateway$admin_port$admin_from$vm_nic" ] && [ "${#allow_out[@]}" -eq 0 ] &&
+  { [ -z "$gateway$admin_port$admin_from$vm_nic$role$link_port" ] && [ "${#allow_out[@]}" -eq 0 ] &&
+    [ "${#link_peers[@]}" -eq 0 ] && [ "$open_out" = 0 ] &&
     [ "${#dns_hosts[@]}" -eq 0 ] &&
     [ "${#vm_addrs[@]}" -eq 0 ] && [ "${#private_ports[@]}" -eq 0 ] &&
     [ "${#private_from[@]}" -eq 0 ] &&
@@ -416,6 +458,30 @@ else
     bad "--private-from and --private-from-admin need a --private-port"
   fi
   [ "$set_nic" = 0 ] || [ "$apply" = 1 ] || bad "--set-nic-firewall needs --apply"
+  case ${role:-all} in
+    all)
+      { [ -z "$link_port" ] && [ "${#link_peers[@]}" -eq 0 ]; } || bad "--link-peer and --link-port need --role core or --role sensors"
+      [ "$open_out" = 0 ] || bad "--open-out needs --role sensors"
+      ;;
+    core | sensors)
+      [ "${#link_peers[@]}" -gt 0 ] || bad "--role $role needs --link-peer (every address of the other VM of the split node)"
+      uniq=()
+      for a in "${link_peers[@]}"; do
+        check_addr --link-peer "$a"
+        [ "$a" != "$gateway" ] || bad "--link-peer $a is the gateway: give the other VM's addresses"
+        in_list "$a" "${uniq[*]:-}" || uniq+=("$a")
+      done
+      link_peers=("${uniq[@]}")
+      link_port=${link_port:-51820}
+      valid_port "$link_port" || bad "--link-port must be a whole number from 1 to 65535"
+      if [ "$role" = sensors ]; then
+        [ "${#vm_addrs[@]}" -gt 0 ] || bad "--role sensors needs --vm-addr (every address of the sensors VM): without it the VM could send from another address, which the core's rules do not know"
+      else
+        [ "$open_out" = 0 ] || bad "--open-out needs --role sensors"
+      fi
+      ;;
+    *) bad "--role must be all, core or sensors" ;;
+  esac
 fi
 
 for t in diff cmp awk sort timeout; do
@@ -636,17 +702,35 @@ build() {
   printf '[OPTIONS]\n\n'
   # No `ipfilter` option: the set of --vm-addr alone filters its NIC, while the option would give
   # every NIC an empty set (and cut off a NIC that later gets firewall=1).
-  printf 'enable: 1\npolicy_in: ACCEPT\npolicy_out: ACCEPT\nmacfilter: 1\n'
+  case $role in
+    core) printf 'enable: 1\npolicy_in: DROP\npolicy_out: ACCEPT\nmacfilter: 1\ndhcp: 1\nndp: 1\n' ;;
+    sensors)
+      if [ "$open_out" = 1 ]; then
+        printf 'enable: 1\npolicy_in: ACCEPT\npolicy_out: ACCEPT\nmacfilter: 1\ndhcp: 1\nndp: 1\n'
+      else
+        printf 'enable: 1\npolicy_in: ACCEPT\npolicy_out: DROP\nmacfilter: 1\ndhcp: 1\nndp: 1\n'
+      fi
+      ;;
+    *) printf 'enable: 1\npolicy_in: ACCEPT\npolicy_out: ACCEPT\nmacfilter: 1\n' ;;
+  esac
   printf '\n[RULES]\n\n'
   # First, so that no later accept can let a DHCP server's replies out: the VM is a DHCP client
   # (it sends to port 67 and 547), never a server (replies go to port 68 and 546).
   rule "OUT DROP -p udp -dport 68" "no DHCP server replies from the VM (rogue DHCP server)"
   rule "OUT DROP -p udp -dport 546" "no DHCPv6 server replies from the VM (rogue DHCP server)"
+  if [ "$role" = core ]; then
+    for r in "${link_peers[@]}"; do
+      rule "OUT DROP -dest $r" "the core never opens a connection to the sensors VM (split node)"
+    done
+  fi
   if [ "$gateway_all" = 1 ]; then
     rule "OUT ACCEPT -dest $gateway" "LAN gateway, every port (--gateway-all)"
   else
     rule "OUT ACCEPT -dest $gateway -p udp -dport 53" "DNS to the LAN gateway"
     rule "OUT ACCEPT -dest $gateway -p tcp -dport 53" "DNS over TCP to the LAN gateway"
+  fi
+  if [ "$role" = sensors ] && [ "$open_out" = 0 ] && [ "$gateway_all" = 0 ]; then
+    rule "OUT ACCEPT -dest $gateway -p udp -dport 123" "NTP to the LAN gateway (strict outbound policy)"
   fi
   seen=" $gateway "
   for r in ${dns_hosts[@]+"${dns_hosts[@]}"}; do
@@ -658,6 +742,14 @@ build() {
   for r in ${allow_out[@]+"${allow_out[@]}"}; do
     rule "OUT ACCEPT -dest $r" "extra LAN host the VM may reach, every port"
   done
+  if [ "$role" = sensors ]; then
+    for r in "${link_peers[@]}"; do
+      rule "OUT ACCEPT -dest $r -p udp -dport $link_port" "WireGuard to the core of the split node"
+    done
+    for r in "${link_peers[@]}"; do
+      rule "OUT DROP -dest $r" "nothing else to the core of the split node"
+    done
+  fi
   for r in $PRIVATE_RANGES; do
     case $r in
       100.64.*) why="shared address space (CGNAT)" ;;
@@ -672,6 +764,19 @@ build() {
   # IPv6 host of the LAN, the Proxmox node included, over fe80::.
   rule "OUT DROP -dest fe80::/10 -p tcp" "no TCP to IPv6 link-local addresses (ICMPv6 is not affected)"
   rule "OUT DROP -dest fe80::/10 -p udp" "no UDP to IPv6 link-local addresses (ICMPv6 is not affected)"
+  if [ "$role" = sensors ] && [ "$open_out" = 0 ]; then
+    rule "OUT ACCEPT -p udp -dport 123" "NTP to the internet (strict outbound policy)"
+    rule "OUT ACCEPT -p tcp -dport 443" "HTTPS to the internet: images, git, Sigstore, OS updates (strict outbound policy)"
+    rule "OUT ACCEPT -p tcp -dport 80" "HTTP to the internet: OS package mirrors (strict outbound policy)"
+  fi
+  if [ "$role" = core ]; then
+    for r in "${link_peers[@]}"; do
+      rule "IN ACCEPT -source $r -p udp -dport $link_port" "WireGuard from the sensors VM of the split node"
+    done
+    for r in "${link_peers[@]}"; do
+      rule "IN DROP -source $r" "nothing else from the sensors VM (split node)"
+    done
+  fi
   rule "IN ACCEPT -source $admin_from -p tcp -dport $admin_port" "admin SSH from the management network"
   rule "IN DROP -p tcp -dport $admin_port" "admin SSH from nowhere else"
   seen=" "
@@ -831,6 +936,15 @@ report_checks() {
     printf '    %s\n' "${nic_cmds[@]}" >&2
   fi
   [ -z "$ipf_problem" ] || warn "$ipf_problem"
+  if [ "$role" = core ] && [ "${#private_ports[@]}" -eq 0 ]; then
+    warn "--role core sets policy_in DROP: only the admin port and WireGuard from the sensors VM answer. Add the dashboard port with --private-port (and --private-from or --private-from-admin) if you reach it through this VM's address"
+  fi
+  if [ "$role" = sensors ] && [ "$open_out" = 1 ]; then
+    warn "--open-out: the sensors VM may open connections to any public address and port. Only the LAN, the core and link-local addresses are dropped"
+  fi
+  if [ "$role" != all ] && [ -n "$role" ]; then
+    warn "--link-peer must list EVERY address of the other VM, IPv6 included (${link_peers[*]}): the split rules know only these"
+  fi
   if [ "${#vm_addrs[@]}" -gt 0 ]; then
     warn "the set ipfilter-$vm_nic filters $vm_nic: the VM can only send from ${vm_addrs[*]}. Any other address it uses, IPv6 included, loses its traffic: keep the console open"
   fi

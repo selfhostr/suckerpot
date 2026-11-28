@@ -265,6 +265,13 @@ Proxmox evaluates the rules top to bottom and the first match wins. The file the
 | 5 | `IN ACCEPT -source <admin CIDR> -p tcp -dport <admin port>`, then `IN DROP -p tcp -dport <admin port>` | The admin SSH answers your management network only. |
 | 6 | For each `--private-port`: `IN ACCEPT -source <tunnel host>`, then `IN DROP -p tcp -dport <port>` | The dashboard (and a hub port) answer the tunnel host only. This is the [upstream filter](#dashboard-bind-and-upstream-filtering) for the dashboard. |
 
+**Split node.** For a node [split across two hosts](#split-across-two-hosts), run it once per VM with `--role`, and list **every** address of the other VM (IPv4 and IPv6) with `--link-peer`, repeated: the split rules know only the addresses listed. Both roles add the options `dhcp: 1` and `ndp: 1`, so the drop policies below keep DHCP and IPv6 neighbour discovery working.
+
+- `--role sensors --link-peer <core> ... --vm-addr <sensors VM> ...` (`--vm-addr` is required, so the sensors VM cannot send from an address the core's rules do not know). It accepts UDP to each core address on the WireGuard port (51820, `--link-port N` for another) and then drops everything else to them, before the private-range drops. Outbound is strict by default: `policy_out: DROP`, with DNS to the gateway and `--dns`, NTP (UDP 123, to the gateway and to the internet), HTTPS (TCP 443: images, git, Sigstore, OS updates) and HTTP (TCP 80: package mirrors) to public addresses, which is what `just update` and the operating system need. Everything else new from the VM is dropped; answers to the connections attackers open still pass. A compromised sensors VM can still reach any public host on those three ports: this layer narrows its way out, it does not close it. `--open-out` keeps `policy_out: ACCEPT` (with a warning), for an agent that needs another port.
+- `--role core --link-peer <sensors VM> ...` sets `policy_in: DROP`: only the admin port, the `--private-port` ports from their sources, and WireGuard from the listed sensors VM addresses reach the core. Put the dashboard port in `--private-port` if you reach it through the core's address. It also drops every connection the core would open to those addresses, and drops anything else from them before the admin and private-port accepts, so they reach neither the admin SSH nor a private port even when `--admin-from` covers them. Tunnel replies are established traffic, which Proxmox accepts before these rules, so the sensors host must start the tunnel (`Endpoint` and `PersistentKeepalive` on its side).
+
+Without `--role` (or with `--role all`) the file is the same as before. Moving an existing VM to a role changes its options (`policy_in` or `policy_out`), which the script cannot tell from an option you set yourself: the dry run lists them and `--apply` asks for `--replace` (the backup keeps the old file).
+
 **Source addresses.** With `--vm-addr ADDR` (repeat it for each address), the file lists the addresses in `[IPSET ipfilter-net0]` (`--vm-nic` picks another NIC): a set with that name filters the NIC, so the VM can only send from them. An address is IPv4 or IPv6, or a CIDR no broader than a `/24` (IPv4) or a `/64` (IPv6); a VM that rotates temporary IPv6 addresses needs its `/64`. The script does not write the `ipfilter: 1` option: it would give every NIC an empty set, which drops all of that NIC's IPv4 traffic, so a NIC that later gets `firewall=1` would lose its traffic. List **every** address the VM uses on that NIC, IPv6 included: any other address loses its traffic, and a wrong list cuts the VM off. The NIC must exist, or the script refuses to apply it.
 
 How it stays safe:
@@ -342,7 +349,7 @@ just guardrails          # static test of the compose layout (no stack needed)
 just egress-check        # live proof, see below
 ```
 
-`just egress-check` prints PASS or FAIL per line and exits non-zero on any FAIL. It checks that `ingest`, `collector` and `analyzer` cannot reach a public address directly or resolve external names, that the gate is open, that the proxy refuses the bridge gateway and loopback names, and then takes the tunnel down to prove that nothing leaves. It briefly stops `vpn`, so run it when a pause of outbound lookups does not matter. For read-only checks that leave the tunnel alone, run `scripts/egress-check.sh --quick`. It never prints the exit address.
+`just egress-check` prints PASS or FAIL per line and exits non-zero on any FAIL. It checks that `ingest`, `collector` and `analyzer` cannot reach a public address directly or resolve external names, that the gate is open, that the proxy refuses the bridge gateway and loopback names, and then takes the tunnel down to prove that nothing leaves. It briefly stops `vpn`, so run it when a pause of outbound lookups does not matter. For read-only checks that leave the tunnel alone, run `scripts/egress-check.sh --quick`. It never prints the exit address. On a [split node](#split-across-two-hosts), run it on both hosts: the core checks its egress as above, that no sensor runs on it and that `corelink` has no way out (a FAIL without the host firewall's link rules); a sensors host has no egress of its own, so every mode checks the isolation of its sensors and of `sensorlink` there.
 
 After it, `sudo nft list table inet suckerpot_host` should show the `sp-vpn` accept rule counting the handshake packets and the drop counters at 0.
 
@@ -683,8 +690,10 @@ The database and the node identity (network key, pseudonym, settings) stay on th
    ```
 
    From `sp-linkup` (the relay's uplink) it allows only new TCP connections to that address and port. On the core, add `--core-link --tunnel-if wg0` (and `--link-port N` if `SENSORS_LINK_PORT` is not 6379) to the options you already use: from `wg0` it accepts only new TCP to the link, in `input` and in `forward`, drops everything else new from the tunnel, and lets nothing but the tunnel open a connection to `corelink` (see [The core's tunnel filter](#the-cores-tunnel-filter)). A node on one host renders none of these options and gets the same ruleset as before.
-8. **Start the sensors**: with release images, `./scripts/verify-images.sh --pull vX.Y.Z` then `just up`; from source, `just up`.
-9. **Move the port forwards** of your router from the old host to the sensors host. Then check `just status` on both hosts (the sensors host shows `Link up`) and the sensor list in **Settings** on the dashboard.
+   On Proxmox VE, also write each VM's hypervisor firewall from the node with its part of the link (see the split node part of [Proxmox firewall](#proxmox-firewall)): `--role sensors` with every address of the core in `--link-peer` and every address of the sensors VM in `--vm-addr`, and `--role core` with every address of the sensors VM in `--link-peer`. The core never opens a connection to the sensors VM, so the sensors host must start the tunnel (`Endpoint` and `PersistentKeepalive` in its WireGuard settings, no `Endpoint` for it on the core).
+8. **Start the sensors**: with release images, `./scripts/verify-images.sh --pull vX.Y.Z` then `just up`; from source, `just up`. On a sensors host `verify-images.sh` checks and pulls only the images that host runs: the twelve sensor images (all of them, so a sensor you turn on later also starts from a verified image) and `hubproxy`, the image of `sensorlink`. On the core it skips the sensor images. The signature check of each image is the same as on one host. It reads the role from `.env` only, and refuses to verify anything when the stack of the host (`docker compose config --images`) names an image of the release outside that list, so `just update` never pulls an image that was not verified.
+9. **Trap packs.** If the export wrote `sp-sensors.env.traps.json` (the core holds a downloaded trap pack bundle), copy it and its `.minisig` with the export, and once `just up` has run on the sensors host, load it there: `./scripts/split.sh traps-import ~/sp-sensors.env.traps.json`. See [Trap packs on the sensors host](#trap-packs-on-the-sensors-host).
+10. **Move the port forwards** of your router from the old host to the sensors host. Then check `just status` on both hosts (the sensors host shows `Link up`), `just egress-check` on both (the core checks its egress and that no sensor runs there; the sensors host checks the isolation of each sensor and of `sensorlink`, and that no sensor reaches the core's tunnel address by itself), and the sensor list in **Settings** on the dashboard.
 
 ### Day to day
 
@@ -696,8 +705,27 @@ The database and the node identity (network key, pseudonym, settings) stay on th
 | Backups, restore, `psql` | as before | refused: the database is on the core |
 | Change the sensors | `just sensors ...` on the core, then export and import again | do not change them here |
 | New certificate | `./scripts/split.sh link-init --force`, `just up`, then export and import again | `just up` after the import |
+| Live checks | `just egress-check`: the egress, no sensor on the core, `corelink` closed | `just egress-check`: the isolation of the sensors and of `sensorlink` (there is no egress to check) |
+| Trap packs | `./scripts/split.sh traps-export traps.json` | `./scripts/split.sh traps-import traps.json` (or `just trap-import traps.json traps.json.minisig`) |
 
-Update the core first, then the sensors host, to the same release. Automatic updates work on both hosts. A trap pack (M37) is downloaded and checked by ingest on the core; the web sensor on a sensors host keeps the packs it shipped with.
+Update the core first, then the sensors host, to the same release. Automatic updates work on both hosts.
+
+### Trap packs on the sensors host
+
+Downloaded trap packs (M37) reach a node through ingest, which the sensors host does not have, and the sensors host has no route to fetch them anyway. So the web sensor there runs the packs its image ships with until you carry the core's bundle over:
+
+```bash
+# on the core
+./scripts/split.sh traps-export traps.json        # writes traps.json and traps.json.minisig
+scp traps.json traps.json.minisig admin@192.0.2.2:suckerpot/
+# on the sensors host
+./scripts/split.sh traps-import traps.json
+rm traps.json traps.json.minisig
+```
+
+`split.sh export` does the first step for you when the core has a bundle (`sp-sensors.env.traps.json`).
+
+This changes nothing in how packs are trusted. The bundle is the one ingest on the core already verified, copied byte for byte. On the sensors host, `traps-import` checks it again with the web sensor's own code, inside the web sensor image, with no network: the signature against the trap pack public key of the release (or `TRAP_PACK_KEY`, which the export carries when the core sets it), the seq, the bundle's shape, and that it is not older than the bundle already there. Only then does it write it to the `trap-packs` volume; the web sensor loads it within 30 seconds and checks the signature a third time. The sensors host needs no private key and no network access, and a file that was changed on the way is refused. Nothing carries newer bundles over by itself: run the two commands again from time to time, and after a `just trap-import` on the core. A bundle never goes back, so running them with the same bundle changes nothing. The local kill list `TRAP_PACKS_DISABLED` goes over with the export.
 
 ### Back to one host
 

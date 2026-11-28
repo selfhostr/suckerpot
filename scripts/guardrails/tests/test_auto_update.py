@@ -850,6 +850,145 @@ def test_asking_for_hubproxy_of_a_release_without_it_fails(sandbox: Sandbox) -> 
     assert proc.returncode != 0
 
 
+ALL_IMAGES = (
+    "redis migrate ingest api collector hubproxy demo sensor-ssh sensor-rdp sensor-telnet "
+    "sensor-web sensor-redis sensor-docker sensor-mysql sensor-mssql sensor-adb sensor-smb "
+    "sensor-sip sensor-synology"
+).split()
+SENSOR_IMAGES = [i for i in ALL_IMAGES if i.startswith("sensor-")]
+
+
+def checked_images(sb: Sandbox, version: str = "v0.6.0") -> list[str]:
+    """The image names cosign was asked to verify, in order."""
+    names = []
+    for call in sb.docker_calls():
+        m = re.search(r"/suckerpot-([a-z-]+):" + re.escape(version) + r"\b", call)
+        if m and " verify " in call:
+            names.append(m.group(1))
+    return names
+
+
+@pytest.mark.parametrize(
+    ("role", "expected"),
+    [
+        ("", ALL_IMAGES),
+        ("all", ALL_IMAGES),
+        ("sensors", ["hubproxy", *SENSOR_IMAGES]),
+        ("core", [i for i in ALL_IMAGES if not i.startswith("sensor-")]),
+    ],
+)
+def test_each_role_verifies_only_the_images_it_runs(
+    sandbox: Sandbox, role: str, expected: list[str]
+) -> None:
+    """M39: a sensors host verifies and pulls the sensors and hubproxy (sensorlink), a core
+    everything but the sensors, one host everything (unchanged)."""
+    stage_images(sandbox, "v0.6.0\n")
+    if role:
+        sandbox.write_env(ENV + f"SUCKERPOT_ROLE={role}\n")
+    proc = sandbox.run("scripts/verify-images.sh", "--pull", "v0.6.0")
+    assert proc.returncode == 0, proc.stderr
+    assert checked_images(sandbox) == expected
+    assert f"all {len(expected)} images" in proc.stdout
+    pulled = [c for c in sandbox.docker_calls() if " pull " in c]
+    assert len(pulled) == len(expected)
+    assert ("only the images this host runs" in proc.stdout) == (role in ("core", "sensors"))
+
+
+def test_an_explicit_only_list_wins_over_the_role(sandbox: Sandbox) -> None:
+    stage_images(sandbox, "v0.6.0\n")
+    sandbox.write_env(ENV + "SUCKERPOT_ROLE=core\n")
+    proc = sandbox.run("scripts/verify-images.sh", "--only", "sensor-ssh", "v0.6.0")
+    assert proc.returncode == 0, proc.stderr
+    assert checked_images(sandbox) == ["sensor-ssh"]
+
+
+def test_a_sensors_host_refuses_a_target_without_hubproxy(sandbox: Sandbox) -> None:
+    stage_images(sandbox, "v0.5.0\n")
+    sandbox.env["SHIM_HUBPROXY_IN_TREE"] = "0"
+    sandbox.write_env(ENV + "SUCKERPOT_ROLE=sensors\n")
+    proc = sandbox.run("scripts/verify-images.sh", "v0.5.0")
+    assert proc.returncode != 0
+    assert "sensorlink" in proc.stderr
+    assert not checked_images(sandbox, "v0.5.0")
+
+
+def test_an_unknown_role_is_refused_before_anything_is_verified(sandbox: Sandbox) -> None:
+    stage_images(sandbox, "v0.6.0\n")
+    sandbox.write_env(ENV + "SUCKERPOT_ROLE=edge\n")
+    proc = sandbox.run("scripts/verify-images.sh", "v0.6.0")
+    assert proc.returncode != 0
+    assert "SUCKERPOT_ROLE" in proc.stderr
+    assert not checked_images(sandbox)
+
+
+RENDERED_DOCKER = r"""#!/bin/sh
+if [ "$*" = "compose config --images" ]; then
+  echo "docker $*" >> "$SHIM_LOG"
+  printf '%s\n' $SHIM_RENDERED
+  exit "${SHIM_RENDER_RC:-0}"
+fi
+exec "$(dirname "$0")/docker.real" "$@"
+"""
+
+
+def render_images(sb: Sandbox, *names: str, prefix: str = "ghcr.io/selfhostr/suckerpot") -> None:
+    """What `docker compose config --images` prints for this host's stack."""
+    (sb.shim / "docker").rename(sb.shim / "docker.real")
+    write_exec(sb.shim / "docker", RENDERED_DOCKER)
+    sb.env["SHIM_RENDERED"] = " ".join(n if "/" in n else f"{prefix}-{n}:v0.8.0" for n in names)
+
+
+def test_a_split_host_refuses_a_stack_image_its_role_does_not_verify(sandbox: Sandbox) -> None:
+    """L2: a profile or override that brings a sensor back on the core must not let
+    `pull --policy missing` fetch an image nobody verified."""
+    stage_images(sandbox, "v0.6.0\n")
+    sandbox.write_env(ENV + "SUCKERPOT_ROLE=core\n")
+    render_images(sandbox, "redis", "ingest", "hubproxy", "sensor-ssh", "timescale/timescaledb:2")
+    proc = sandbox.run("scripts/verify-images.sh", "--pull", "v0.6.0")
+    assert proc.returncode != 0
+    assert "does not verify: sensor-ssh" in proc.stderr
+    assert not checked_images(sandbox)
+    assert not [c for c in sandbox.docker_calls() if " pull " in c]
+
+
+def test_a_split_host_whose_stack_matches_its_role_passes(sandbox: Sandbox) -> None:
+    stage_images(sandbox, "v0.6.0\n")
+    sandbox.write_env(ENV + "SUCKERPOT_ROLE=sensors\n")
+    render_images(sandbox, "hubproxy", "sensor-ssh", "sensor-web", "docker.io/library/busybox:1")
+    proc = sandbox.run("scripts/verify-images.sh", "v0.6.0")
+    assert proc.returncode == 0, proc.stderr
+    assert "compose config --images" in "\n".join(sandbox.calls())
+
+
+def test_a_split_host_that_cannot_render_its_stack_stops(sandbox: Sandbox) -> None:
+    stage_images(sandbox, "v0.6.0\n")
+    sandbox.write_env(ENV + "SUCKERPOT_ROLE=sensors\n")
+    render_images(sandbox)
+    sandbox.env["SHIM_RENDER_RC"] = "1"
+    proc = sandbox.run("scripts/verify-images.sh", "v0.6.0")
+    assert proc.returncode != 0
+    assert not checked_images(sandbox)
+
+
+def test_the_role_comes_from_env_file_only(sandbox: Sandbox) -> None:
+    stage_images(sandbox, "v0.6.0\n")
+    sandbox.write_env(ENV + "SUCKERPOT_ROLE=core\n")
+    sandbox.env["SUCKERPOT_ROLE"] = "all"
+    proc = sandbox.run("scripts/verify-images.sh", "v0.6.0")
+    assert proc.returncode != 0
+    assert "not the role in .env" in proc.stderr
+    assert not checked_images(sandbox)
+
+
+def test_a_core_refuses_a_target_without_hubproxy(sandbox: Sandbox) -> None:
+    stage_images(sandbox, "v0.5.0\n")
+    sandbox.env["SHIM_HUBPROXY_IN_TREE"] = "0"
+    sandbox.write_env(ENV + "SUCKERPOT_ROLE=core\n")
+    proc = sandbox.run("scripts/verify-images.sh", "v0.5.0")
+    assert proc.returncode != 0
+    assert "corelink" in proc.stderr
+
+
 def expect_file(sb: Sandbox, digest: str, names: str = "redis api") -> Path:
     path = sb.root / "expect.txt"
     path.write_text("".join(f"image.{n}={digest}\n" for n in names.split()))

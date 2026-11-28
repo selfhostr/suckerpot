@@ -30,7 +30,7 @@ A rollback replaces the database with the dump. Everything written after that du
 
 Flags can be combined, for example `just update v0.9.0 --yes`.
 
-On a node split across two hosts (see [Split across two hosts](deployment.md#split-across-two-hosts)), update the core first, then the sensors host, to the same release. The sensors host has no database: its update takes no dump and runs no migration, reads the running version from `sensorlink`, and a rollback puts back the code and the images only.
+On a node split across two hosts (see [Split across two hosts](deployment.md#split-across-two-hosts)), update the core first, then the sensors host, to the same release. The sensors host has no database: its update takes no dump and runs no migration, reads the running version from `sensorlink`, and a rollback puts back the code and the images only. Each host verifies and pulls only the images it runs: the sensor images and `hubproxy` on the sensors host, the others on the core.
 
 ## What `just update` does
 

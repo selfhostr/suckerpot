@@ -47,6 +47,7 @@ COPIED = [
     "scripts/lib/enrol_wait.sh",
     "scripts/lib/ports-check.sh",
     "scripts/lib/ports_check_filter.py",
+    "scripts/lib/trap_install.py",
     "netproto/suckerpot_netproto/data/pseudonym_words.txt",
     ".env.example",
     "docker-compose.yml",

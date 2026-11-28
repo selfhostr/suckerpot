@@ -541,6 +541,10 @@ def test_other_bad_arguments(box: Box, args: list[str]) -> None:
         ["--vm-addr", "192.0.2.60"],
         ["--vm-nic", "net0"],
         ["--dns", "192.0.2.53"],
+        ["--role", "sensors"],
+        ["--link-peer", "192.0.2.20"],
+        ["--link-port", "51820"],
+        ["--open-out"],
     ],
 )
 def test_undo_takes_only_the_vmid(box: Box, extra: list[str]) -> None:
@@ -1312,3 +1316,157 @@ def test_the_sensor_ports_match_the_env_example() -> None:
     listed = re.search(r'^SENSOR_PORTS="([0-9 ]+)"', SCRIPT.read_text(), re.MULTILINE)
     assert listed is not None
     assert set(listed.group(1).split()) == wanted
+
+
+# ---------------------------------------------------------------- split node (M39)
+LINK_PEER = "192.0.2.20"
+LINK_PEER6 = "2001:db8::20"
+VM_ADDR = ("--vm-addr", "192.0.2.21", "--vm-addr", "2001:db8::21")
+SPLIT_OPTIONS = ["macfilter: 1", "dhcp: 1", "ndp: 1"]
+STRICT_OUT = [
+    "OUT ACCEPT -p udp -dport 123",
+    "OUT ACCEPT -p tcp -dport 443",
+    "OUT ACCEPT -p tcp -dport 80",
+]
+
+
+def test_role_all_writes_exactly_what_it_always_did(box: Box) -> None:
+    default = box.vm(*FULL[len(BASE) :])
+    explicit = box.vm(*FULL[len(BASE) :], "--role", "all")
+    assert explicit.returncode == 0, explicit.stderr
+    assert generated(explicit.stdout) == generated(default.stdout)
+    assert rules(generated(explicit.stdout)) == FULL_RULES
+
+
+def test_the_sensors_vm_is_pinned_and_reaches_the_core_on_wireguard_only(box: Box) -> None:
+    proc = box.vm(
+        "--allow-out",
+        "192.0.2.53",
+        "--role",
+        "sensors",
+        "--link-peer",
+        LINK_PEER,
+        "--link-peer",
+        LINK_PEER6,
+        *VM_ADDR,
+    )
+    assert proc.returncode == 0, proc.stderr
+    text = generated(proc.stdout)
+    # Strict outbound policy by default.
+    assert options(text) == ["enable: 1", "policy_in: ACCEPT", "policy_out: DROP", *SPLIT_OPTIONS]
+    assert rules(text) == [
+        *DHCP,
+        *GATEWAY,
+        "OUT ACCEPT -dest 192.0.2.1 -p udp -dport 123",
+        "OUT ACCEPT -dest 192.0.2.53",
+        f"OUT ACCEPT -dest {LINK_PEER} -p udp -dport 51820",
+        f"OUT ACCEPT -dest {LINK_PEER6} -p udp -dport 51820",
+        f"OUT DROP -dest {LINK_PEER}",
+        f"OUT DROP -dest {LINK_PEER6}",
+        *PRIVATE_DROPS,
+        *LINK_LOCAL,
+        *STRICT_OUT,
+        *ADMIN,
+    ]
+    assert "[IPSET ipfilter-net0]" in text
+    assert "EVERY address of the other VM" in proc.stderr
+
+
+def test_open_out_keeps_the_outbound_policy_open_and_says_so(box: Box) -> None:
+    proc = box.vm("--role", "sensors", "--link-peer", LINK_PEER, *VM_ADDR, "--open-out")
+    assert proc.returncode == 0, proc.stderr
+    text = generated(proc.stdout)
+    assert options(text) == ["enable: 1", "policy_in: ACCEPT", "policy_out: ACCEPT", *SPLIT_OPTIONS]
+    got = rules(text)
+    assert not set(STRICT_OUT) & set(got)
+    assert "OUT ACCEPT -dest 192.0.2.1 -p udp -dport 123" not in got
+    assert f"OUT DROP -dest {LINK_PEER}" in got
+    assert "--open-out: the sensors VM may open connections" in proc.stderr
+
+
+def test_the_core_drops_by_default_and_takes_only_wireguard_from_the_sensors_vm(
+    box: Box,
+) -> None:
+    proc = box.vm(
+        "--private-port",
+        "8443",
+        "--private-from-admin",
+        "--role",
+        "core",
+        "--link-peer",
+        LINK_PEER,
+        "--link-peer",
+        LINK_PEER6,
+        "--link-peer",
+        LINK_PEER,
+        "--link-port",
+        "51900",
+    )
+    assert proc.returncode == 0, proc.stderr
+    text = generated(proc.stdout)
+    assert options(text) == ["enable: 1", "policy_in: DROP", "policy_out: ACCEPT", *SPLIT_OPTIONS]
+    assert rules(text) == [
+        *DHCP,
+        f"OUT DROP -dest {LINK_PEER}",
+        f"OUT DROP -dest {LINK_PEER6}",
+        *GATEWAY,
+        *PRIVATE_DROPS,
+        *LINK_LOCAL,
+        f"IN ACCEPT -source {LINK_PEER} -p udp -dport 51900",
+        f"IN ACCEPT -source {LINK_PEER6} -p udp -dport 51900",
+        f"IN DROP -source {LINK_PEER}",
+        f"IN DROP -source {LINK_PEER6}",
+        *ADMIN,
+        "IN ACCEPT -source 198.51.100.0/24 -p tcp -dport 8443",
+        "IN DROP -p tcp -dport 8443",
+    ]
+    assert "policy_in DROP" not in proc.stderr  # a private port is there: no warning
+
+
+def test_a_core_without_a_private_port_is_warned_about_the_drop_policy(box: Box) -> None:
+    proc = box.vm("--role", "core", "--link-peer", LINK_PEER)
+    assert proc.returncode == 0, proc.stderr
+    assert "--role core sets policy_in DROP" in proc.stderr
+
+
+def test_the_core_drop_comes_before_any_accept_out(box: Box) -> None:
+    proc = box.vm("--gateway-all", "--role", "core", "--link-peer", LINK_PEER)
+    got = rules(generated(proc.stdout))
+    assert got.index(f"OUT DROP -dest {LINK_PEER}") < got.index("OUT ACCEPT -dest 192.0.2.1")
+
+
+def test_switching_a_vm_to_a_role_changes_options_so_it_needs_replace(box: Box) -> None:
+    """policy_in DROP may be the owner's own option: switching role shows it and asks for
+    --replace (the backup keeps the old file); later reruns of the same role are clean."""
+    assert box.vm("--apply").returncode == 0
+    core = ("--role", "core", "--link-peer", LINK_PEER, "--apply")
+    refused = box.vm(*core)
+    assert refused.returncode == 4
+    assert "[OPTIONS] policy_in: ACCEPT" in refused.stdout
+    assert box.vm(*core, "--replace").returncode == 0
+    again = box.vm(*core)
+    assert again.returncode == 0, again.stderr
+    assert "not generated by this script" not in again.stdout
+
+
+@pytest.mark.parametrize(
+    ("args", "message"),
+    [
+        (["--role", "sensors", *VM_ADDR], "needs --link-peer"),
+        (["--role", "core"], "needs --link-peer"),
+        (["--role", "sensors", "--link-peer", LINK_PEER], "needs --vm-addr"),
+        (["--role", "edge", "--link-peer", LINK_PEER], "--role must be all, core or sensors"),
+        (["--link-peer", LINK_PEER], "need --role core or --role sensors"),
+        (["--role", "all", "--link-port", "51820"], "need --role core or --role sensors"),
+        (["--open-out"], "--open-out needs --role sensors"),
+        (["--role", "core", "--link-peer", LINK_PEER, "--open-out"], "--open-out needs"),
+        (["--role", "core", "--link-peer", "192.0.2.0/24"], "is not an IPv4 or IPv6 address"),
+        (["--role", "core", "--link-peer", "192.0.2.1"], "is the gateway"),
+        (["--role", "core", "--link-peer", LINK_PEER, "--link-port", "0"], "--link-port"),
+        (["--role", "core", "--role", "core", "--link-peer", LINK_PEER], "given twice"),
+    ],
+)
+def test_bad_split_arguments(box: Box, args: list[str], message: str) -> None:
+    proc = box.vm(*args)
+    assert proc.returncode == 2
+    assert message in proc.stderr
