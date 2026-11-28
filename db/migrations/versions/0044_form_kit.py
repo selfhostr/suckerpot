@@ -13,8 +13,9 @@ quotes it matched that report and left the others without an outcome.
   outcome of a report is computed from the replies of every report of its kit, and a verified
   reply links the sources it names in each of them.
 * Backfill: reports already sent by form in one action (same ``sent_at`` and ``sent_by``, more
-  than one report) get a shared id, so replies to kits submitted before this version count for
-  the whole kit too.
+  than one report) get a shared id, derived from those two values (deterministic, so a rescan
+  of the grouped subquery gives every report of a kit the same id), so replies to kits
+  submitted before this version count for the whole kit too.
 
 Safe on a large database: one nullable column with no default on a small table (no rewrite),
 a partial index on the rows that have it.
@@ -55,7 +56,8 @@ def upgrade() -> None:
         """
         UPDATE abuse_reports r SET form_kit = k.kit
         FROM (
-            SELECT sent_at, sent_by, gen_random_uuid() AS kit
+            SELECT sent_at, sent_by,
+                   md5(sent_at::text || '|' || coalesce(sent_by, ''))::uuid AS kit
             FROM abuse_reports
             WHERE sent_via = 'form' AND sent_at IS NOT NULL
             GROUP BY sent_at, sent_by HAVING count(*) > 1

@@ -572,6 +572,25 @@ async def test_ticking_some_sources_of_the_provider_kit(
     assert status == {older: "sent", draft: "draft"}
 
 
+async def test_a_kit_submission_must_include_its_first_report(
+    client: httpx.AsyncClient, lenient: None
+) -> None:
+    # The description's reference names the first report (the oldest week): leaving it unsent
+    # would send a reference that matches no sent report.
+    await set_intro(client)
+    await seed_form()
+    await seed_older_reviewed()
+    kit = (await client.get(f"/api/v1/abuse/reports/{FORM_ID}/kit")).json()
+    assert kit["reports"][0]["public_id"] == str(OLDER_ID)
+    tick = [{"kind": "attack_source", "subject_type": "ip", "value": SOURCES[0]}]
+    r = await client.post(
+        f"/api/v1/abuse/reports/{FORM_ID}/submitted",
+        json={"revision": kit["revision"], "reports": kit["reports"], "subjects": tick},
+    )
+    assert r.status_code == 422 and r.json()["code"] == "kit_lead_not_ticked"
+    assert len((await client.get("/api/v1/abuse/forms")).json()["items"]) == 1
+
+
 async def test_the_kit_carries_the_fill_helper_data(
     client: httpx.AsyncClient, lenient: None
 ) -> None:

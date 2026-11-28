@@ -669,6 +669,16 @@ async def mark_submitted(
         return error(422, "Tick at least one address.", "no_subjects")
     if not ticked <= every:
         return error(409, "The report changed while you were reading it.", "unknown_subject")
+    if len(group) > 1 and not keys_of[group[0][0].id] & ticked:
+        # The kit's description ends with the first report's reference: a submission without
+        # it would leave that report open, and a reply quoting the reference would find a
+        # report that was never sent instead of the kit.
+        return error(
+            422,
+            "Tick at least one address of the first report of this kit: the form's description "
+            "names that report.",
+            "kit_lead_not_ticked",
+        )
     principal = await current_principal(request)
     actor = principal.username if principal else "anonymous"
     now = datetime.now(UTC)

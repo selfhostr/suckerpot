@@ -800,6 +800,8 @@ def test_form_kit_migration_and_grants() -> None:
     assert "OLD.form_kit IS NULL AND OLD.status <> 'sent' AND NEW.status = 'sent'" in guard
     assert "AND NEW.sent_via = 'form'" in guard
     assert "op.execute(KIT_GUARD)" in code
+    # The backfill id is derived from the submission, never random per row.
+    assert "md5(sent_at::text" in code and "gen_random_uuid" not in code
     # Only the small reports table is touched.
     for big in ("events", "sessions", "indicators", "indicator_sessions"):
         assert not re.search(rf"\b(TABLE|ON|INTO|FROM|UPDATE)\s+{big}\b", code), big
