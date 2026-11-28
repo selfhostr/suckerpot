@@ -10,7 +10,7 @@
 #   2. cosign verify-blob: signed by the release workflow of the repository named in
 #      SUCKERPOT_IMAGE_PREFIX, on refs/tags/<this tag>;
 #   3. schema, version (= the tag), major, digest shapes;
-#   4. commit == `git rev-parse <tag>^{commit}` (the tag was not moved after signing);
+#   4. commit == `git rev-parse --verify refs/tags/<tag>^{commit}` (the tag was not moved after signing);
 #   5. network_defaults_sha256 == sha256 of config/network-defaults.env in the tag's tree;
 #   With --bundle FILE (a node bundle install, which has no git): instead of 4 and 5, FILE has the
 #   node_bundle_sha256 of the manifest, the commit it names is the signed one, and its
@@ -190,8 +190,9 @@ elif [ -n "$bundle_file" ]; then
   [ "$defaults_sha" = "$m_defaults" ] || die "config/network-defaults.env of the bundle does not match the signed hash" 5
 else
   # ---- 4. the tag still points at the signed commit
-  tag_commit=$(git rev-parse "$tag^{commit}" 2> /dev/null || true)
-  [ -n "$tag_commit" ] || die "tag $tag not found in this checkout (git fetch --tags)" 5
+  # --verify -q: a missing tag prints nothing (plain rev-parse echoes its argument back).
+  tag_commit=$(git rev-parse -q --verify "refs/tags/$tag^{commit}" 2> /dev/null || true)
+  [ -n "$tag_commit" ] || die "tag $tag not found locally; run: git fetch --tags origin" 5
   [ "$tag_commit" = "$m_commit" ] \
     || die "the tag $tag points at ${tag_commit:0:12} but the signed manifest names ${m_commit:0:12}" 5
 

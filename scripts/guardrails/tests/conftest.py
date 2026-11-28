@@ -143,6 +143,8 @@ case "$*" in
   "rev-parse --show-toplevel") echo "${SHIM_TOPLEVEL:-$(pwd -P)}" ;;
   "rev-parse HEAD") rd head ;;
   "rev-parse --short HEAD") rd head | cut -c1-7 ;;
+  "rev-parse -q --verify refs/tags/v"*"^{commit}")
+    c=$(rd tagcommit); [ -n "$c" ] || exit 1; echo "$c" ;;
   "rev-parse -q --verify refs/tags/"*)
     t=${4#refs/tags/}
     grep -qx "$t" "$SHIM_DIR/gitstate/tags" 2>/dev/null; exit $? ;;

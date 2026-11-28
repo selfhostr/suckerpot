@@ -77,6 +77,52 @@ def test_resolved_by_subject(rules: ReplyRules) -> None:
     assert classify(rules, mail(subject="Case 4411 resolved"))[0] == "resolved"
 
 
+# A real registrar acknowledgement (Namecheap), wrapped as it arrives. The tail stands for the
+# boilerplate that follows the cut; it holds a phrase the resolved rule reads as an action.
+RECEIPT = (
+    "Thank you for contacting the Namecheap Legal and Abuse department. We confirm receipt of\r\n"
+    "your report. It will be reviewed and processed following our policies. Please note that\r\n"
+    "Namecheap investigates a large volume of complaints; therefore, we will respond to you\r\n"
+    "only if additional information on the matter is required. However, rest assured that\r\n"
+    "your complaint will be properly evaluated, and appropriate action will be taken. Our\r\n"
+    "customer has been notified and the content has been removed if a violation is found.\r\n"
+)
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        mail(body=RECEIPT),
+        mail(body=RECEIPT, extra={"Auto-Submitted": "auto-replied"}),
+        mail(body=RECEIPT, subject="Re: Abuse report for 198.51.100.23 - resolved"),
+        mail(body="We have received your report. It will be investigated.\r\n"),
+    ],
+)
+def test_a_receipt_that_promises_a_review_is_an_acknowledgement(
+    rules: ReplyRules, raw: bytes
+) -> None:
+    assert classify(rules, raw) == ("auto_ack", "auto-ack-receipt")
+
+
+def test_a_receipt_with_a_ticket_number_is_a_ticket(rules: ReplyRules) -> None:
+    raw = mail(subject="[#ABC-123-45678]: Abuse report for 198.51.100.23", body=RECEIPT)
+    assert classify(rules, raw) == ("ticket_opened", "ticket-opened")
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "Hello,\r\n\r\nIP 198.51.100.23 Has Been Blocked.\r\n",
+        "Dear reporter, the server has been suspended. Regards, Abuse Team\r\n",
+        "Thank you for your report. The issue has been resolved.\r\n",
+        # A receipt with no review to come: the action is the answer.
+        "We have received your report. The server has been suspended.\r\n",
+    ],
+)
+def test_genuine_resolutions_stay_resolved(rules: ReplyRules, body: str) -> None:
+    assert classify(rules, mail(body=body)) == ("resolved", "resolved-action-taken")
+
+
 @pytest.mark.parametrize(
     ("phrase", "rule"),
     [

@@ -575,6 +575,15 @@ def test_the_commit_must_be_the_commit_of_the_tag(sandbox: Sandbox) -> None:
     assert "signed manifest names" in proc.stderr
 
 
+def test_a_tag_missing_locally_says_so_and_how_to_fetch_it(sandbox: Sandbox) -> None:
+    stage_release(sandbox)
+    sandbox.git_set("tagcommit", "")  # not fetched: git rev-parse --verify finds nothing
+    proc = verify(sandbox, "--auto", "v0.9.0")
+    assert proc.returncode == 5
+    assert "tag v0.9.0 not found locally; run: git fetch --tags origin" in proc.stderr
+    assert "points at" not in proc.stderr
+
+
 @pytest.mark.parametrize(
     "override",
     [
