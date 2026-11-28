@@ -29,6 +29,19 @@ test("abuse report blocked and demo", async ({ page }, info) => {
   await expect(page.getByText("Demo data, do not send.")).toBeVisible()
 })
 
+test("abuse form kit with the fill helper", async ({ page }, info) => {
+  // M38: one kit per provider (src/mocks/abuse-forms.ts), with the browser fill helper box.
+  await page.goto("/defend/abuse?status=forms")
+  await expect(h1(page, "Abuse reports")).toBeVisible()
+  await page.getByRole("button", { name: "Open the kit" }).click()
+  const helper = page.getByRole("region", { name: "Fill the form in your browser" })
+  await expect(helper).toBeVisible()
+  await expect(helper.getByRole("link", { name: "Fill abuse form" })).toBeVisible()
+  await expect(helper.getByRole("button", { name: "Copy fill data" })).toBeVisible()
+  await settle(page)
+  await shoot(page, "abuse-form-kit", info.project.name, true)
+})
+
 test("settings reporting", async ({ page }, info) => {
   await page.goto("/settings?tab=reporting")
   await expect(page.getByRole("textbox", { name: "Reply contact" })).toBeVisible()
