@@ -103,7 +103,7 @@ Pull the new code, then run `docker compose up -d --build` from `hub/`. Migratio
 
 ## Behind a tunnel
 
-Use this mode when the host already uses ports 80 and 443, or when you do not want to expose the host at all. A Cloudflare Tunnel connector (`cloudflared`, on another machine) sends plain HTTP to one host port and Cloudflare ends TLS. The worker reaches the internet only through an existing authenticated HTTP proxy, such as a VPN gateway.
+Use this mode when the host already uses ports 80 and 443, or when you do not want to expose the host at all. A Cloudflare Tunnel connector (`cloudflared`, on another machine) sends plain HTTP to one host port and Cloudflare ends TLS. The worker reaches the internet either directly (a hub on a machine of its own) or only through an existing authenticated HTTP proxy, such as a VPN gateway (a hub that shares a host with a node).
 
 ```bash
 docker compose -f docker-compose.yml -f docker-compose.tunnel.yml up -d --build
@@ -117,15 +117,16 @@ Set these in `.env` (see the end of `.env.example`). The overlay needs Docker Co
 | `HUB_HTTP_PORT` | Host port that maps to Caddy's port 8080 |
 | `HUB_TRUSTED_PROXY` | Required. The peer address allowed to name the client (see below) |
 | `HUB_PUBLIC_SUBNET` | Subnet of the `hub-public` network, `198.18.77.0/24` by default. Change it if it collides with yours |
-| `HUB_EGRESS_NETWORK` | Name of the existing Docker network the proxy is on. It must already exist and be created with `internal: true`, with the proxy as its only uplink |
-| `HUB_EGRESS_PROXY` | The proxy URL, for example `http://user:change-me@vpn:8888` |
+| `HUB_EGRESS_PROXY` | Optional. The proxy URL, for example `http://user:change-me@vpn:8888`. Unset: the worker and the admin CLI use the base file's direct route out (`hub-out`) |
+| `HUB_EGRESS_NETWORK` | With `HUB_EGRESS_PROXY` only. Name of the existing Docker network the proxy is on. It must already exist and be created with `internal: true`, with the proxy as its only uplink. A proxy set without this network fails closed: compose refuses to start |
 
 What the overlay changes:
 
 - **Caddy** loads `Caddyfile.tunnel` instead of `Caddyfile`. It serves plain HTTP on 8080 for both names, needs no capability and no sysctl, and is the only service with a published port. A test keeps `Caddyfile.tunnel` identical to `Caddyfile` apart from the site addresses, the trust settings and the forwarding header.
 - **Client addresses.** Caddy trusts the `Cf-Connecting-Ip` header only from `HUB_TRUSTED_PROXY`, and rewrites `X-Forwarded-For` with that address for `hub-api`. The rate limits then work per client and not per tunnel. The main `Caddyfile` has no such trust. When the connector runs on another machine, Docker's iptables rules keep its real source address, so set `HUB_TRUSTED_PROXY` to the connector's address. Only when the connector runs on the hub host itself (or a connection arrives through Docker's userland proxy) does Caddy see the gateway of the `hub-public` bridge instead: then use the first address of `HUB_PUBLIC_SUBNET` (`198.18.77.1` by default). The value accepts several space-separated addresses or ranges. To check which peer Caddy sees, send one request through the tunnel and run `docker compose exec caddy netstat -tn | grep :8080`: the foreign address of the connection is the peer. This only reads the live socket table; nothing is logged. Either way, anyone who can reach the host port can name any client address, so firewall that port to the tunnel connector only, and keep `HUB_BIND` private.
+- **Outbound traffic without a proxy.** With `HUB_EGRESS_PROXY` unset, `hub-worker` and `hub-admin` keep the base file's `hub-out` network and reach RDAP, the report mailbox, the corroboration sources, the range lists and abuse.ch directly from the host's address. Use this only on a machine of its own (a VM with its own public address); **never on a host that also runs a node**, whose address must never send anything (see [Where to run the hub](#where-to-run-the-hub)).
+- **Outbound traffic with a proxy.** `hub-worker` and `hub-admin` join the proxy's network instead of `hub-out` and get `HTTPS_PROXY` and `HTTP_PROXY`, so no service has a direct route out. RDAP, the corroboration sources, the range lists and the abuse.ch submissions all go through the proxy. The overlay picks the network with the entry `hub-out${HUB_EGRESS_PROXY:+-proxy}`.
 - **The egress network must have no other route.** Create it with `internal: true` and put only the proxy on it as the uplink. The worker checks this at start: when a proxy variable is set and the container has a default route, it logs the code `egress_default_route` and refuses to start.
-- **Outbound traffic.** `hub-worker` and `hub-admin` join the proxy's network and get `HTTPS_PROXY` and `HTTP_PROXY`. The `hub-out` network is unused, so no service has a direct route out. RDAP, the corroboration sources, the range lists and the abuse.ch submissions all go through the proxy.
 
 In the Cloudflare dashboard, add two public hostnames to the tunnel, one for `HUB_DOMAIN` and one for `HUB_FEEDS_DOMAIN`. Both point at `http://<host>:<HUB_HTTP_PORT>`, where `<host>` is `HUB_BIND`.
 
@@ -134,7 +135,7 @@ Upgrading an existing tunnel install: the overlay gives `hub-public` a fixed sub
 Things to know:
 
 - **Cloudflare sees client addresses and request contents.** It ends TLS, so it handles every request. The "no client address is logged" promise covers the hub only. Turn off Cloudflare logging and analytics for these hostnames where you can, and tell nodes that this mode puts a third party in the path.
-- **Report mail goes through the proxy too.** When `HTTPS_PROXY`, `HTTP_PROXY` or `ALL_PROXY` is set (upper or lower case), the mailer opens an HTTP `CONNECT` tunnel to the SMTP host through the proxy (Basic proxy authentication from the URL, percent-decoded), then uses implicit TLS on port 465 or STARTTLS otherwise, with full certificate and host name checks against `HUB_SMTP_HOST`. In this mode TLS is always required, whatever `HUB_SMTP_STARTTLS` says, and there is never a direct connection or a fallback to one. A literal SMTP address must be public. If the proxy or the VPN is down, refuses the tunnel, or the link breaks before the message is sent, the mailer logs a constant code (`proxy_unreachable`, `proxy_refused`, `smtp_link_down`, ...), never a password, and leaves the reports approved and queued for the next run. Only a definitive SMTP answer from the server marks a report failed.
+- **Report mail goes through the proxy too** (when one is set). When `HTTPS_PROXY`, `HTTP_PROXY` or `ALL_PROXY` is set (upper or lower case), the mailer opens an HTTP `CONNECT` tunnel to the SMTP host through the proxy (Basic proxy authentication from the URL, percent-decoded), then uses implicit TLS on port 465 or STARTTLS otherwise, with full certificate and host name checks against `HUB_SMTP_HOST`. In this mode TLS is always required, whatever `HUB_SMTP_STARTTLS` says, and there is never a direct connection or a fallback to one. A literal SMTP address must be public. If the proxy or the VPN is down, refuses the tunnel, or the link breaks before the message is sent, the mailer logs a constant code (`proxy_unreachable`, `proxy_refused`, `smtp_link_down`, ...), never a password, and leaves the reports approved and queued for the next run. Only a definitive SMTP answer from the server marks a report failed.
 - **Keep the proxy credentials secret.** They live in `.env`, which is never committed.
 
 ## Configuration

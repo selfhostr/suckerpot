@@ -17,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- Hub tunnel overlay: `HUB_EGRESS_PROXY` is optional. Unset, the worker and the admin CLI reach the internet directly (a hub on a machine of its own); set, the behaviour is unchanged (the proxy is the only way out, and a proxy without `HUB_EGRESS_NETWORK` refuses to start). The proxy network's compose key is now `hub-out-proxy`.
 - The form queue shows one card per provider: every open form report of a provider (a reviewed one and the new draft, or several mailboxes the shared directory gives to one provider) is one kit with every address and one evidence file, and **Submitted** records them all in one step. `POST /api/v1/abuse/reports/{id}/submitted` takes the kit's `reports` list and refuses a kit that changed since it was read; the queue and the kit return `reports`, and the kit returns `fill`.
 
 ### Fixed
