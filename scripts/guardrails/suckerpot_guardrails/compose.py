@@ -37,7 +37,21 @@ EXTERNAL_NETWORKS: dict[str, dict[str, str]] = {
         "name": "sp-hubgate",
         "com.docker.network.bridge.enable_icc": "false",
     },
+    # M39 split node, core: the published side of the corelink relay (tunnel address only).
+    "sensors-link": {
+        "name": "sp-link",
+        "com.docker.network.bridge.enable_ip_masquerade": "false",
+        "com.docker.network.bridge.enable_icc": "false",
+    },
+    # M39 split node, sensors host: the uplink of the sensorlink relay, its only member.
+    "link-uplink": {
+        "name": "sp-linkup",
+        "com.docker.network.bridge.enable_icc": "false",
+    },
 }
+# M39: the relays of a split node and the one port the core publishes for them.
+LINK_SERVICES = ("corelink", "sensorlink")
+LINK_PORT_PREFIX = "${SENSORS_LINK_BIND:?"
 # The host's own admin SSH port is private to each operator, so it is configuration, never a
 # constant: ADMIN_SSH_PORT in the environment (the variable scripts/check-ports.sh reads from
 # .env). When it is unset, PUBLISHABLE_PORTS below still refuses any port that is not a sensor
@@ -58,6 +72,8 @@ GATEWAY_MODE = "com.docker.network.bridge.gateway_mode_ipv4"
 # Linux interface names hold at most 15 characters.
 MAX_BRIDGE_NAME = 15
 
+SENSOR_NAMES = tuple("ssh rdp telnet web redis docker mysql mssql adb smb sip synology".split())
+
 # The fixed bridge name of every network in a real install (base file, with or without the
 # low-memory and participant overlays). The host firewall (scripts/host/*.nft) matches these.
 # Test overlays drop them, so a throwaway project never clashes with a live stack.
@@ -71,10 +87,15 @@ BRIDGE_NAMES: dict[str, str] = {
     "samples": "sp-samples",
     "backend": "sp-backend",
     "tools": "sp-tools",
-    **{
-        f"sensors-{s}": f"sp-s-{s}"
-        for s in "ssh rdp telnet web redis docker mysql mssql adb smb sip synology".split()
-    },
+    **{f"sensors-{s}": f"sp-s-{s}" for s in SENSOR_NAMES},
+}
+
+# M39: the networks the split overlays add (docker-compose.core.yml, docker-compose.sensors.yml).
+# Kept apart from BRIDGE_NAMES, which is the network set of the base file.
+SPLIT_BRIDGE_NAMES: dict[str, str] = {
+    "sensors-link": "sp-link",
+    "link-backend": "sp-linkbk",
+    "link-uplink": "sp-linkup",
 }
 
 # --- Container hardening (every service of every supported rendering) --------------------------
@@ -278,6 +299,9 @@ def check_compose(compose: Compose) -> list[str]:
         "vpn-uplink": {"vpn"},
         "egress-proxy": {"vpn", "ingest", "collector"},
         "hub-uplink": {"hubproxy"},
+        "sensors-link": {"corelink"},
+        "link-backend": {"corelink", "redis"},
+        "link-uplink": {"sensorlink"},
     }
     for net, want in expected_members.items():
         if net in networks and members.get(net, set()) != want:
@@ -340,7 +364,7 @@ def check_compose(compose: Compose) -> list[str]:
             for key in ("cap_add", "devices", "privileged", "pid", "ipc", "network_mode"):
                 if svc.get(key):
                     problems.append(f"service '{name}' must not set {key}")
-        if svc.get("ports") and not (name.startswith("sensor-") or name == "api"):
+        if svc.get("ports") and not (name.startswith("sensor-") or name in ("api", "corelink")):
             problems.append(f"service '{name}' must not publish ports")
         proxy_vars = sorted(k for k in _env(svc) if k.lower() in PROXY_ENV)
         if proxy_vars:
@@ -396,6 +420,7 @@ def check_compose(compose: Compose) -> list[str]:
             problems.append("service 'vpn' must mount /vpn/entrypoint.sh read-only")
 
     problems += _check_hubproxy(services)
+    problems += _check_link(services, networks)
     problems += _check_ports(services)
     problems += _check_sensor_switches(services)
     problems += _check_images(services)
@@ -452,6 +477,61 @@ def _check_hubproxy(services: Mapping[str, Any]) -> list[str]:
             problems.append(f"service 'hubproxy' must set {key}")
     if hub.get("dns"):
         problems.append("service 'hubproxy' needs Docker's resolver (no dns override)")
+    return problems
+
+
+def _check_link(services: Mapping[str, Any], networks: Mapping[str, Any]) -> list[str]:
+    """M39: the two relays of a split node, when an overlay defines them.
+
+    corelink: publishes one port, only on SENSORS_LINK_BIND, forwards to Valkey's TLS port, and is
+    on exactly sensors-link and link-backend. sensorlink: no port, on link-uplink and sensor
+    networks only, forwards to SENSORS_LINK_HOST. Both: the relay command, no volume, no
+    privilege, Docker's resolver off for outside names. Valkey never joins a routed network.
+    """
+    problems: list[str] = []
+    for name in LINK_SERVICES:
+        svc = services.get(name)
+        if svc is None:
+            continue
+        if list(svc.get("command") or []) != ["python", "-m", "hubproxy.relay"]:
+            problems.append(f"service '{name}' must run python -m hubproxy.relay")
+        if svc.get("build", {}).get("dockerfile") != "hubproxy/Dockerfile":
+            problems.append(f"service '{name}' must use the hubproxy image")
+        for key in ("volumes", "cap_add", "devices", "privileged", "network_mode", "profiles"):
+            if svc.get(key):
+                problems.append(f"service '{name}' must not set {key}")
+        if list(svc.get("dns") or []) != ["127.0.0.1"]:
+            problems.append(f"service '{name}' must set dns: [\"127.0.0.1\"]")
+        if _env(svc).get("RELAY_LISTEN_PORT") != "6379":
+            problems.append(f"service '{name}' must listen on 6379")
+    core = services.get("corelink")
+    if core is not None:
+        if _service_networks(core) != {"sensors-link", "link-backend"}:
+            problems.append("service 'corelink' must be on exactly sensors-link and link-backend")
+        ports = list(core.get("ports") or [])
+        if len(ports) != 1 or not str(ports[0]).startswith(LINK_PORT_PREFIX):
+            problems.append("service 'corelink' must publish one port, on SENSORS_LINK_BIND only")
+        elif not str(ports[0]).endswith(":6379"):
+            problems.append("service 'corelink' must publish its port 6379")
+        env = _env(core)
+        if (env.get("RELAY_TARGET_HOST"), env.get("RELAY_TARGET_PORT")) != ("redis", "6380"):
+            problems.append("service 'corelink' must forward to redis:6380 (the TLS port)")
+    sensor = services.get("sensorlink")
+    if sensor is not None:
+        nets = _service_networks(sensor)
+        if "link-uplink" not in nets or any(
+            n != "link-uplink" and not n.startswith("sensors-") for n in nets
+        ):
+            problems.append("service 'sensorlink' must be on link-uplink and sensor networks only")
+        if sensor.get("ports"):
+            problems.append("service 'sensorlink' must not publish ports")
+        if not _env(sensor).get("RELAY_TARGET_HOST", "").startswith("${SENSORS_LINK_HOST:?"):
+            problems.append("service 'sensorlink' must forward to SENSORS_LINK_HOST")
+    redis = services.get("redis")
+    if redis is not None:
+        for net in _service_networks(redis):
+            if net in EXTERNAL_NETWORKS or (networks.get(net) or {}).get("internal") is not True:
+                problems.append(f"service 'redis' is on non-internal network '{net}'")
     return problems
 
 
@@ -565,7 +645,7 @@ def check_bridge_names(compose: Compose) -> list[str]:
     problems: list[str] = []
     networks: dict[str, Any] = compose.get("networks") or {}
     for net, cfg in networks.items():
-        want = BRIDGE_NAMES.get(net)
+        want = BRIDGE_NAMES.get(net) or SPLIT_BRIDGE_NAMES.get(net)
         got = ((cfg or {}).get("driver_opts") or {}).get(BRIDGE_NAME)
         if want is None:
             problems.append(f"network '{net}' has no fixed bridge name in the guardrails")
@@ -884,3 +964,95 @@ def profile_view(compose: Compose, profiles: Iterable[str]) -> dict[str, Any]:
             n: (compose.get("networks") or {}).get(n) or {} for n in sorted(used_networks)
         },
     }
+
+
+# --- M39 split node: the core and sensors overlays ---------------------------------------------
+CORE_ONLY = frozenset({"redis", "db", "migrate", "backup", "ingest", "api"})
+SPLIT_OVERLAY_KEYS: dict[str, dict[str, set[str]]] = {
+    # Existing services: what each overlay may change. New services are the relays only.
+    "core": {
+        **{f"sensor-{s}": {"profiles"} for s in SENSOR_NAMES},
+        "redis": {"environment", "networks"},
+    },
+    "sensors": {
+        **{name: {"profiles"} for name in CORE_ONLY},
+        **{f"sensor-{s}": {"environment", "depends_on"} for s in SENSOR_NAMES},
+    },
+}
+SPLIT_NEW_SERVICES = {"core": {"corelink"}, "sensors": {"sensorlink"}}
+SPLIT_NEW_NETWORKS = {"core": {"sensors-link", "link-backend"}, "sensors": {"link-uplink"}}
+SPLIT_SENSOR_ENV = {"REDIS_TLS", "REDIS_TLS_CA", "EVENTS_RETRY", "EVENTS_SOCKET_TIMEOUT_S"}
+SPLIT_REDIS_ENV = {"SENSORS_LINK_TLS_CERT", "SENSORS_LINK_TLS_KEY", "SENSORS_LINK_CA"}
+
+
+def check_split_overlay(base: Compose, overlay: Compose, role: str) -> list[str]:
+    """M39: an overlay changes only the keys of SPLIT_OVERLAY_KEYS and adds only its relay."""
+    problems: list[str] = []
+    allowed = SPLIT_OVERLAY_KEYS[role]
+    extra_top = set(overlay) - {"services", "networks"}
+    if extra_top:
+        problems.append(f"{role} overlay may only set services and networks: {sorted(extra_top)}")
+    base_services: dict[str, Any] = base.get("services") or {}
+    for name, svc in (overlay.get("services") or {}).items():
+        if name not in base_services:
+            if name not in SPLIT_NEW_SERVICES[role]:
+                problems.append(f"{role} overlay must not add service '{name}'")
+            continue
+        keys = set(svc or {}) - allowed.get(name, set())
+        if keys:
+            problems.append(f"{role} overlay must not change {name}: {sorted(keys)}")
+        env = set(_env(svc or {}))
+        if name.startswith("sensor-") and env - SPLIT_SENSOR_ENV:
+            problems.append(f"{role} overlay sets other variables on {name}")
+        if name == "redis" and env - SPLIT_REDIS_ENV:
+            problems.append(f"{role} overlay sets other variables on redis")
+    new_nets = set(overlay.get("networks") or {})
+    if new_nets - SPLIT_NEW_NETWORKS[role] or new_nets & set(base.get("networks") or {}):
+        problems.append(
+            f"{role} overlay may only add the networks {sorted(SPLIT_NEW_NETWORKS[role])}"
+        )
+    return problems
+
+
+def check_split(compose: Compose, role: str, profiles: Iterable[str] = ()) -> list[str]:
+    """M39: which services run on each host of a split node, and how they reach each other."""
+    problems: list[str] = []
+    services: dict[str, Any] = compose.get("services") or {}
+    active = active_services(compose, profiles)
+    sensors = {n for n in active if n.startswith("sensor-")}
+    if role == "core":
+        if sensors:
+            problems.append(f"core must not run sensors: {sorted(sensors)}")
+        missing = (CORE_ONLY | {"corelink"}) - active
+        if missing:
+            problems.append(f"core must run {sorted(missing)}")
+        published = sorted(
+            n for n in active if services[n].get("ports") and n not in ("api", "corelink")
+        )
+        if published:
+            problems.append(f"core must publish only the dashboard and the link: {published}")
+    elif role == "sensors":
+        want = {f"sensor-{s}" for s in SENSOR_NAMES} | {"sensorlink"}
+        if active != want:
+            problems.append(
+                f"sensors host must run exactly the sensors and sensorlink, "
+                f"extra {sorted(active - want)}, missing {sorted(want - active)}"
+            )
+        link_nets = _service_networks(services.get("sensorlink") or {})
+        for name in sorted(sensors):
+            svc = services[name]
+            if _service_networks(svc) & {"link-uplink"}:
+                problems.append(f"sensor '{name}' must not join link-uplink")
+            if _service_networks(svc) - {"ingress"} - link_nets:
+                problems.append(f"sensor '{name}' has a network sensorlink is not on")
+            env = _env(svc)
+            if env.get("REDIS_HOST") != "redis" or env.get("REDIS_TLS") != "1":
+                problems.append(f"sensor '{name}' must reach redis (the relay) over TLS")
+            if not env.get("REDIS_TLS_CA", "").startswith("${SENSORS_LINK_CA:?"):
+                problems.append(f"sensor '{name}' must pin SENSORS_LINK_CA")
+            want_var = "REDIS_SENSOR_" + name.removeprefix("sensor-").upper() + "_PASSWORD"
+            if want_var not in env.get("REDIS_PASSWORD", ""):
+                problems.append(f"sensor '{name}' must use its own Valkey user")
+    else:
+        problems.append(f"unknown role '{role}'")
+    return problems

@@ -38,6 +38,7 @@ All commands are `just` recipes. Run `just` with no arguments to list them.
 | `just ports` | Run `scripts/check-ports.sh`: refuse a port layout that exposes the wrong thing (see [Deployment](../deployment.md#port-guard)) |
 | `just config` | Run the port guard, then check that `docker-compose.yml` is valid |
 | `just psql` | Open a `psql` shell as the database owner, inside the database container. Maintenance only. |
+| `just split ...` | Split the node across two hosts (`role`, `link-init`, `export`, `import`, `show`): see [Split across two hosts](../deployment.md#split-across-two-hosts) |
 
 ### Backup and restore
 

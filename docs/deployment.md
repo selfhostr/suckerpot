@@ -574,6 +574,96 @@ Then check the logs for new events:
 docker compose logs --tail=50 ingest
 ```
 
+## Split across two hosts
+
+A node can run on two machines instead of one: a **sensors host** that faces the internet and runs only the sensors, and a **core** on your LAN that runs everything else (Valkey, the database, ingest, the dashboard, the backups and the VPN). If someone breaks out of a sensor on the sensors host, they find no database, no dashboard and no secret of the core there. They get only the right to append events to the sensors' own streams, which is all a sensor container has today. Design and threat model: [M39](dev/design/m39.md).
+
+```{admonition} Before you start
+:class: note
+
+- Both hosts run the same release, from M39 on.
+- The tunnel between them is yours to set up: WireGuard, managed by the operating system, outside SuckerPot. SuckerPot needs one thing from it: the sensors host must reach TCP 6379 on the core's tunnel address. On the core, allow only that port from the tunnel.
+- The examples use `192.0.2.1` for the core's tunnel address and `192.0.2.2` for the sensors host. Use your own.
+```
+
+### How it fits together
+
+```
+Internet ──► sensors host (DMZ)                         core (LAN)
+             sensor-* ──► sensorlink ══ WireGuard ══► corelink ──► Valkey (TLS port) ──► ingest ──► database
+             (internal networks, alias "redis")       192.0.2.1:6379                               └► dashboard
+```
+
+- **The role.** `SUCKERPOT_ROLE` in `.env` is `all` (one host, the default), `core` or `sensors`. Each role adds one compose overlay to `COMPOSE_FILE`: `docker-compose.core.yml` or `docker-compose.sensors.yml`. `scripts/split.sh` writes both settings, and `scripts/check-role.sh` (run by `just up` and `just update`) refuses a mismatch.
+- **Valkey stays internal.** On the core, Valkey gets a second, TLS-only port. The `corelink` relay (`python -m hubproxy.relay`, the image of the small proxy) is published on the tunnel address only (`SENSORS_LINK_BIND`) and forwards to that TLS port. It carries bytes and never sees a password or an event.
+- **The sensors keep no route.** On the sensors host each sensor stays on its own internal network. There, `redis` is the `sensorlink` relay, which forwards to the core's tunnel address and nowhere else. The sensors speak TLS end to end with the core's Valkey and accept only the core's certificate.
+- **The same Valkey users.** Each sensor logs in with its own `sensor-<name>` user, which may only append to its own stream. Only the passwords of the enabled sensors go to the sensors host. The admin, ingest and database passwords, the TLS key, the dashboard and VPN secrets stay on the core.
+- **Link outages.** On a sensors host, a sensor keeps each event and tries again (from 0.5 s up to every 15 s) while the core cannot be reached. Events wait in the sensor's queue (5,000 events or 8 MiB per sensor), and once that is full the newest ones are dropped. The sensors keep answering attackers the whole time.
+- **Sensor health.** The dashboard computes it from the stored events, so remote sensors show up as before: active, quiet or silent. When the link is down every sensor turns quiet after 15 minutes, and `just status` on the sensors host says `Link DOWN`. The core's `.env` stays the record of which sensors are on and their ports: change them there, then export and import again (below).
+
+### Move an existing node to two hosts
+
+The database and the node identity (network key, pseudonym, settings) stay on the core: nothing is reinstalled.
+
+1. **Back up.** Update the node to a release with M39 and take a dump: `just backup-host`.
+2. **Bring up the tunnel** between the two hosts and the core's tunnel rule (TCP 6379 from the tunnel only). Check from the sensors host that the core's tunnel address answers ping.
+3. **If the core is a new machine**, move the node there first: copy the checkout's `.env` (it holds the node's secrets; copy it over SSH), restore the dump (see [Data volumes and backups](#data-volumes-and-backups)) and check that the dashboard works. If the current host becomes the core, skip this step.
+4. **On the core**, make it the core and create the link certificate:
+
+   ```bash
+   ./scripts/split.sh role core --bind 192.0.2.1
+   ./scripts/split.sh link-init
+   just up
+   ```
+
+   `role core` stops and removes the sensor containers on this host (their data volumes stay). Events already queued in Valkey are kept and stored. `link-init` runs `openssl` inside the node's own Valkey image, with no network. The certificate authority signs one certificate and its key is never written down.
+5. **Export the sensors host's settings** on the core, copy them over SSH, then delete the file:
+
+   ```bash
+   ./scripts/split.sh export sp-sensors.env
+   scp sp-sensors.env admin@192.0.2.2:
+   rm sp-sensors.env
+   ```
+
+   The file (mode 0600) holds the tunnel address and port, the core's CA certificate, the project and volume names, the release, the sensor switches, ports and banners, and the passwords of the enabled sensors' Valkey users. Nothing else. The command prints counts, never a value. Never send the file through chat, mail or a shared folder.
+6. **On the sensors host**, clone the same release as the core, import the file and delete it:
+
+   ```bash
+   git clone https://github.com/selfhostr/suckerpot.git && cd suckerpot
+   git switch --detach vX.Y.Z            # the core's release
+   ./scripts/split.sh import ~/sp-sensors.env
+   rm ~/sp-sensors.env
+   ```
+
+   `import` builds the `.env` of the sensors host. Settings that only the core uses get random local values there, unrelated to the core's. It refuses a file that sets anything a sensors host never receives, and it never touches an existing full or core install.
+7. **Host firewall of the sensors host.** It is the full template with the link rule filled in:
+
+   ```bash
+   scripts/host/render-firewall.sh --full --admin-ssh-port <port> --sensors-link 192.0.2.1:6379 --out /tmp/suckerpot.nft
+   sudo scripts/host/install-firewall.sh /tmp/suckerpot.nft
+   ```
+
+   From `sp-linkup` (the relay's uplink) it allows only new TCP connections to that address and port. On the core, render the firewall as before with `--core-link` added: it drops anything new from `sp-link`. A node on one host renders neither option and gets the same ruleset as before.
+8. **Start the sensors**: with release images, `./scripts/verify-images.sh --pull vX.Y.Z` then `just up`; from source, `just up`.
+9. **Move the port forwards** of your router from the old host to the sensors host. Then check `just status` on both hosts (the sensors host shows `Link up`) and the sensor list in **Settings** on the dashboard.
+
+### Day to day
+
+| Task | Core | Sensors host |
+| --- | --- | --- |
+| Start, stop | `just up`, `just down` | `just up`, `just down` |
+| Update | `just update` (backup first, as always) | `just update`: no backup and no migration (there is no database); the version is read from `sensorlink` |
+| Status | `just status` | `just status`: the services, the link to the core, the firewall |
+| Backups, restore, `psql` | as before | refused: the database is on the core |
+| Change the sensors | `just sensors ...` on the core, then export and import again | do not change them here |
+| New certificate | `./scripts/split.sh link-init --force`, `just up`, then export and import again | `just up` after the import |
+
+Update the core first, then the sensors host, to the same release. Automatic updates work on both hosts. A trap pack (M37) is downloaded and checked by ingest on the core; the web sensor on a sensors host keeps the packs it shipped with.
+
+### Back to one host
+
+On the sensors host, `just down`. On the core, `./scripts/split.sh role all` and `just up`: the sensors start on the core again, with the same Valkey users. Move the port forwards back.
+
 ## Upgrading
 
 Use `just update`. It takes a database dump first, checks the image signatures and records how to go back. `just rollback` puts the previous state back. See [Updates and rollback](updates.md).

@@ -4,7 +4,7 @@
 #
 #   render-firewall.sh --participant --admin-ssh-port N [--out FILE]
 #   render-firewall.sh --full --admin-ssh-port N [--dashboard-port N] [--vpn-endpoint IP:PORT]
-#                      [--out FILE]
+#                      [--core-link | --sensors-link IP:PORT] [--out FILE]
 #
 # Common options:
 #   --dns IP           an upstream resolver for hubproxy's DNS (repeat it); replaces the ones read
@@ -16,6 +16,13 @@
 #   --vpn-endpoint IP:PORT
 #                      participant with a VPN, or full mode with the egress profile: the one
 #                      WireGuard endpoint sp-vpn may reach. Without it, sp-vpn may open nothing.
+#   --core-link        the core of a split node (M39): add the rules of the link relay (sp-link
+#                      and sp-linkbk never reach the host, nothing new leaves sp-link).
+#   --sensors-link IP:PORT
+#                      the sensors host of a split node (M39): the same rules, and sp-linkup may
+#                      open TCP to the core's tunnel address and link port only (SENSORS_LINK_HOST
+#                      and SENSORS_LINK_PORT in .env). Without either option the ruleset has no
+#                      split rule at all ("#split: " lines of the template are removed).
 #   --allow-bridge NAME
 #                      accept a bridge that is not Docker's but matches br-* or sp-* (repeat it);
 #                      see "Bridges" below. Only when you know what that bridge carries.
@@ -72,6 +79,8 @@ mode=""
 admin_port=""
 dashboard_port=8443
 vpn_endpoint=""
+sensors_link=""
+core_link=0
 out=""
 resolv_conf=/etc/resolv.conf
 systemd_resolv_conf=/run/systemd/resolve/resolv.conf
@@ -79,7 +88,7 @@ dns=()
 allow_bridges=()
 engine=$ENGINE_ID
 # SuckerPot's fixed bridge names (docker-compose.yml; scripts/guardrails checks they match).
-SP_BRIDGES="sp-ingress sp-dashboard sp-vpn sp-hubgate sp-egress sp-hubproxy sp-samples sp-backend sp-tools sp-s-ssh sp-s-rdp sp-s-telnet sp-s-web sp-s-redis sp-s-docker sp-s-mysql sp-s-mssql sp-s-adb sp-s-smb sp-s-sip sp-s-synology"
+SP_BRIDGES="sp-ingress sp-dashboard sp-vpn sp-hubgate sp-egress sp-hubproxy sp-samples sp-backend sp-tools sp-link sp-linkbk sp-linkup sp-s-ssh sp-s-rdp sp-s-telnet sp-s-web sp-s-redis sp-s-docker sp-s-mysql sp-s-mssql sp-s-adb sp-s-smb sp-s-sip sp-s-synology"
 
 need_value() { { [ "$#" -ge 2 ] && [ -n "$2" ]; } || die "$1 needs a value"; }
 
@@ -90,7 +99,7 @@ while [ "$#" -gt 0 ]; do
       mode=${1#--}
       shift
       ;;
-    --admin-ssh-port | --dashboard-port | --vpn-endpoint | --out | --dns | --resolv-conf | --systemd-resolv-conf | --allow-bridge | --engine)
+    --admin-ssh-port | --dashboard-port | --vpn-endpoint | --sensors-link | --out | --dns | --resolv-conf | --systemd-resolv-conf | --allow-bridge | --engine)
       need_value "$@"
       case $1 in
         --allow-bridge) allow_bridges+=("$2") ;;
@@ -98,12 +107,17 @@ while [ "$#" -gt 0 ]; do
         --admin-ssh-port) admin_port=$2 ;;
         --dashboard-port) dashboard_port=$2 ;;
         --vpn-endpoint) vpn_endpoint=$2 ;;
+        --sensors-link) sensors_link=$2 ;;
         --out) out=$2 ;;
         --dns) dns+=("$2") ;;
         --resolv-conf) resolv_conf=$2 ;;
         --systemd-resolv-conf) systemd_resolv_conf=$2 ;;
       esac
       shift 2
+      ;;
+    --core-link)
+      core_link=1
+      shift
       ;;
     -h | --help)
       sed -n '2,/^set -euo/p' "${BASH_SOURCE[0]}" | sed '$d; s/^# \{0,1\}//'
@@ -132,6 +146,22 @@ if [ -n "$vpn_endpoint" ]; then
   [ "$vpn_ip" != "$vpn_endpoint" ] || die "--vpn-endpoint must be IP:PORT"
   valid_ipv4 "$vpn_ip" || die "--vpn-endpoint: '$vpn_ip' is not an IPv4 address"
   valid_port "$vpn_port" || die "--vpn-endpoint: '$vpn_port' is not a port"
+fi
+
+link_ip=127.0.0.1
+link_port=6379
+split=$core_link
+[ "$core_link" = 0 ] || [ -z "$sensors_link" ] || die "choose one of --core-link and --sensors-link"
+[ "$core_link" = 0 ] || [ "$mode" = full ] || die "--core-link is only for --full (a split node is a full install)"
+if [ -n "$sensors_link" ]; then
+  split=1
+  [ "$mode" = full ] || die "--sensors-link is only for --full (a split node is a full install)"
+  link_ip=${sensors_link%:*}
+  link_port=${sensors_link##*:}
+  [ "$link_ip" != "$sensors_link" ] || die "--sensors-link must be IP:PORT"
+  valid_ipv4 "$link_ip" || die "--sensors-link: '$link_ip' is not an IPv4 address"
+  case $link_ip in 0.* | 127.* | 22[4-9].* | 23[0-9].* | 2[4-5][0-9].*) die "--sensors-link: '$link_ip' is not a usable address" ;; esac
+  valid_port "$link_port" || die "--sensors-link: '$link_port' is not a port"
 fi
 
 # --- Bridges: refuse to match a host bridge that is not Docker's --------------------------------
@@ -261,7 +291,12 @@ fi
 
 rendered=$(
   awk -v admin="$admin_port" -v dash="$dashboard_port" -v vip="$vpn_ip" -v vport="$vpn_port" \
-    -v dnsset="$hubgate_dns" -v vpn="$vpn_endpoint" -v engine="$engine" '
+    -v dnsset="$hubgate_dns" -v vpn="$vpn_endpoint" -v engine="$engine" \
+    -v lip="$link_ip" -v lport="$link_port" -v splitnode="$split" '
+    /^#split:/ {
+      if (splitnode != "1") next
+      sub(/^#split: ?/, "")
+    }
     /^#podman:/ {
       if (engine != "podman") next
       sub(/^#podman: ?/, "")
@@ -271,6 +306,8 @@ rendered=$(
     /^define VPN_ENDPOINT_IP = /   { print "define VPN_ENDPOINT_IP = " vip; next }
     /^define VPN_ENDPOINT_PORT = / { print "define VPN_ENDPOINT_PORT = " vport; next }
     /^define HUBGATE_DNS = /       { print "define HUBGATE_DNS = " dnsset; next }
+    /^define LINK_IP = /           { print "define LINK_IP = " lip; next }
+    /^define LINK_PORT = /         { print "define LINK_PORT = " lport; next }
     /^ *# @VPN_ACCEPT@$/ {
       if (vpn != "") {
         sub(/# @VPN_ACCEPT@/, "iifname \"sp-vpn\" ct state new ip daddr " vip " udp dport " vport " counter accept")

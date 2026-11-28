@@ -80,11 +80,18 @@ else
 fi
 
 # Did the schema move? Compare the revision recorded before the update with the live one.
-alembic_now=$(dc exec -T db sh -c \
-  'PGPASSWORD="$POSTGRES_PASSWORD" exec psql -q -At -h 127.0.0.1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "SELECT version_num FROM alembic_version"' \
-  2> /dev/null | tr -d '\r' | head -n 1 || true)
+alembic_now=""
+if [ "$(node_role)" = sensors ]; then
+  # The sensors host of a split node (M39) has no database: code and images only.
+  db_mode=sensors
+else
+  alembic_now=$(dc exec -T db sh -c \
+    'PGPASSWORD="$POSTGRES_PASSWORD" exec psql -q -At -h 127.0.0.1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "SELECT version_num FROM alembic_version"' \
+    2> /dev/null | tr -d '\r' | head -n 1 || true)
+fi
 [[ $alembic_now =~ ^[A-Za-z0-9_]{1,64}$ ]] || alembic_now=""
 case $db_mode in
+  sensors) restore_db=0; db_reason="a sensors host has no database" ;;
   restore) restore_db=1; db_reason="--restore-db" ;;
   keep) restore_db=0; db_reason="--keep-db" ;;
   *)
@@ -173,6 +180,7 @@ fi
 
 echo "[4/4] Starting"
 bash scripts/check-ports.sh --dotenv-only
+[ ! -f scripts/check-role.sh ] || bash scripts/check-role.sh
 if [ "$mode" = images ]; then
   compose_up_recreating -d --no-build --pull never --wait --wait-timeout 600
 else

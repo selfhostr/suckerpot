@@ -314,6 +314,13 @@ switching=0
 if [ -e .env ]; then
   [ "$dry_run" = 0 ] || die "SuckerPot is already installed here (.env exists). The dry run needs a checkout without .env."
   existing=1
+  # A split node (M39, docs/deployment.md "Split across two hosts"): the sensors host is set up by
+  # scripts/split.sh import, and the core keeps its mode (only --repair runs here).
+  case $(node_role) in
+    sensors) die "this is the sensors host of a split node: the installer does not apply here. Use just up, just update and scripts/split.sh (docs/deployment.md)." ;;
+    core) [ -z "$stack" ] || [ "$stack" = full ] || die "this is the core of a split node: it stays a full install (./scripts/split.sh role all first to change it)" ;;
+    invalid) die "SUCKERPOT_ROLE in .env must be all, core or sensors" ;;
+  esac
   cur_stack=$(env_get SUCKERPOT_STACK_MODE full)
   case $cur_stack in full | participant) ;; *) die "SUCKERPOT_STACK_MODE in .env must be full or participant" ;; esac
   if [ "$repair" = 1 ]; then

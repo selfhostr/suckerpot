@@ -15,7 +15,7 @@ from pathlib import Path
 
 import pytest
 
-from suckerpot_guardrails.compose import BRIDGE_NAMES
+from suckerpot_guardrails.compose import BRIDGE_NAMES, SPLIT_BRIDGE_NAMES
 
 ROOT = Path(__file__).resolve().parents[3]
 HOST = ROOT / "scripts" / "host"
@@ -328,7 +328,9 @@ def test_without_docker_bridges_are_judged_by_name(resolv: Path, name: str, ok: 
 def test_renderer_knows_every_fixed_bridge_name() -> None:
     match = re.search(r'^SP_BRIDGES="([^"]+)"$', RENDER.read_text(), re.M)
     assert match
-    assert set(match.group(1).split()) == set(BRIDGE_NAMES.values())
+    assert set(match.group(1).split()) == set(BRIDGE_NAMES.values()) | set(
+        SPLIT_BRIDGE_NAMES.values()
+    )
 
 
 # --- Arguments ---------------------------------------------------------------------------------

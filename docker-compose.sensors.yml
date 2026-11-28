@@ -1,0 +1,230 @@
+# Split node, sensors role (M39, docs/dev/design/m39.md). Structural changes only.
+#
+# The sensors host runs the sensors and one relay, nothing else: no Valkey, database, ingest, API,
+# backup or VPN. scripts/split.sh import writes, from the file the core exported:
+#
+#   SUCKERPOT_ROLE=sensors
+#   COMPOSE_FILE=docker-compose.yml:docker-compose.sensors.yml
+#   COMPOSE_PROFILES=            (empty: no vpn, hubproxy, collector, analyzer)
+#   SENSORS_LINK_HOST=<the core's tunnel address>  SENSORS_LINK_PORT=6379  SENSORS_LINK_CA=<base64>
+#   REDIS_SENSOR_<NAME>_PASSWORD for the enabled sensors only
+#
+# Each sensor keeps its own internal network and REDIS_HOST=redis: on that network "redis" is
+# `sensorlink`, a fixed-destination TCP relay to the core. The sensors talk TLS end to end with
+# the core's Valkey (the relay only carries bytes) and pin the core's CA. A sensor still has no
+# route anywhere. scripts/guardrails/tests/test_split.py fails if this file changes anything else.
+services:
+  # A profile nothing sets: these never start on a sensors host.
+  redis:
+    profiles: [core]
+  db:
+    profiles: [core]
+  migrate:
+    profiles: [core]
+  backup:
+    profiles: [core]
+  ingest:
+    profiles: [core]
+  api:
+    profiles: [core]
+
+  sensor-ssh:
+    environment:
+      REDIS_TLS: "1"
+      REDIS_TLS_CA: ${SENSORS_LINK_CA:?SENSORS_LINK_CA must be set in .env (scripts/split.sh import)}
+      EVENTS_RETRY: "1"
+      EVENTS_SOCKET_TIMEOUT_S: "10"
+    # Started, not healthy: a core that is down must not keep the sensors from listening.
+    depends_on: !override
+      sensorlink:
+        condition: service_started
+  sensor-rdp:
+    environment:
+      REDIS_TLS: "1"
+      REDIS_TLS_CA: ${SENSORS_LINK_CA:?SENSORS_LINK_CA must be set in .env (scripts/split.sh import)}
+      EVENTS_RETRY: "1"
+      EVENTS_SOCKET_TIMEOUT_S: "10"
+    # Started, not healthy: a core that is down must not keep the sensors from listening.
+    depends_on: !override
+      sensorlink:
+        condition: service_started
+  sensor-telnet:
+    environment:
+      REDIS_TLS: "1"
+      REDIS_TLS_CA: ${SENSORS_LINK_CA:?SENSORS_LINK_CA must be set in .env (scripts/split.sh import)}
+      EVENTS_RETRY: "1"
+      EVENTS_SOCKET_TIMEOUT_S: "10"
+    # Started, not healthy: a core that is down must not keep the sensors from listening.
+    depends_on: !override
+      sensorlink:
+        condition: service_started
+  sensor-web:
+    environment:
+      REDIS_TLS: "1"
+      REDIS_TLS_CA: ${SENSORS_LINK_CA:?SENSORS_LINK_CA must be set in .env (scripts/split.sh import)}
+      EVENTS_RETRY: "1"
+      EVENTS_SOCKET_TIMEOUT_S: "10"
+    # Started, not healthy: a core that is down must not keep the sensors from listening.
+    depends_on: !override
+      sensorlink:
+        condition: service_started
+  sensor-redis:
+    environment:
+      REDIS_TLS: "1"
+      REDIS_TLS_CA: ${SENSORS_LINK_CA:?SENSORS_LINK_CA must be set in .env (scripts/split.sh import)}
+      EVENTS_RETRY: "1"
+      EVENTS_SOCKET_TIMEOUT_S: "10"
+    # Started, not healthy: a core that is down must not keep the sensors from listening.
+    depends_on: !override
+      sensorlink:
+        condition: service_started
+  sensor-docker:
+    environment:
+      REDIS_TLS: "1"
+      REDIS_TLS_CA: ${SENSORS_LINK_CA:?SENSORS_LINK_CA must be set in .env (scripts/split.sh import)}
+      EVENTS_RETRY: "1"
+      EVENTS_SOCKET_TIMEOUT_S: "10"
+    # Started, not healthy: a core that is down must not keep the sensors from listening.
+    depends_on: !override
+      sensorlink:
+        condition: service_started
+  sensor-mysql:
+    environment:
+      REDIS_TLS: "1"
+      REDIS_TLS_CA: ${SENSORS_LINK_CA:?SENSORS_LINK_CA must be set in .env (scripts/split.sh import)}
+      EVENTS_RETRY: "1"
+      EVENTS_SOCKET_TIMEOUT_S: "10"
+    # Started, not healthy: a core that is down must not keep the sensors from listening.
+    depends_on: !override
+      sensorlink:
+        condition: service_started
+  sensor-mssql:
+    environment:
+      REDIS_TLS: "1"
+      REDIS_TLS_CA: ${SENSORS_LINK_CA:?SENSORS_LINK_CA must be set in .env (scripts/split.sh import)}
+      EVENTS_RETRY: "1"
+      EVENTS_SOCKET_TIMEOUT_S: "10"
+    # Started, not healthy: a core that is down must not keep the sensors from listening.
+    depends_on: !override
+      sensorlink:
+        condition: service_started
+  sensor-adb:
+    environment:
+      REDIS_TLS: "1"
+      REDIS_TLS_CA: ${SENSORS_LINK_CA:?SENSORS_LINK_CA must be set in .env (scripts/split.sh import)}
+      EVENTS_RETRY: "1"
+      EVENTS_SOCKET_TIMEOUT_S: "10"
+    # Started, not healthy: a core that is down must not keep the sensors from listening.
+    depends_on: !override
+      sensorlink:
+        condition: service_started
+  sensor-smb:
+    environment:
+      REDIS_TLS: "1"
+      REDIS_TLS_CA: ${SENSORS_LINK_CA:?SENSORS_LINK_CA must be set in .env (scripts/split.sh import)}
+      EVENTS_RETRY: "1"
+      EVENTS_SOCKET_TIMEOUT_S: "10"
+    # Started, not healthy: a core that is down must not keep the sensors from listening.
+    depends_on: !override
+      sensorlink:
+        condition: service_started
+  sensor-sip:
+    environment:
+      REDIS_TLS: "1"
+      REDIS_TLS_CA: ${SENSORS_LINK_CA:?SENSORS_LINK_CA must be set in .env (scripts/split.sh import)}
+      EVENTS_RETRY: "1"
+      EVENTS_SOCKET_TIMEOUT_S: "10"
+    # Started, not healthy: a core that is down must not keep the sensors from listening.
+    depends_on: !override
+      sensorlink:
+        condition: service_started
+  sensor-synology:
+    environment:
+      REDIS_TLS: "1"
+      REDIS_TLS_CA: ${SENSORS_LINK_CA:?SENSORS_LINK_CA must be set in .env (scripts/split.sh import)}
+      EVENTS_RETRY: "1"
+      EVENTS_SOCKET_TIMEOUT_S: "10"
+    # Started, not healthy: a core that is down must not keep the sensors from listening.
+    depends_on: !override
+      sensorlink:
+        condition: service_started
+
+  # Every sensor network (alias "redis") -> the core's tunnel address. Bytes only.
+  sensorlink:
+    image: ${SUCKERPOT_IMAGE_PREFIX:-local/${COMPOSE_PROJECT_NAME:-unset}}-hubproxy:${SUCKERPOT_VERSION:-dev}
+    build:
+      context: .
+      dockerfile: hubproxy/Dockerfile
+      args:
+        VERSION: ${SUCKERPOT_BUILD_VERSION:-dev}
+        BUILD_KIND: source
+        COMMIT: ${SUCKERPOT_BUILD_COMMIT:-unknown}
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    user: "10001:10001"
+    command: ["python", "-m", "hubproxy.relay"]
+    environment:
+      # An IPv4 literal (scripts/check-role.sh): nothing is resolved.
+      RELAY_TARGET_HOST: ${SENSORS_LINK_HOST:?SENSORS_LINK_HOST must be set in .env (scripts/split.sh import)}
+      RELAY_TARGET_PORT: ${SENSORS_LINK_PORT:-6379}
+      RELAY_LISTEN_PORT: "6379"
+      RELAY_MAX_CONNS: "64"
+    dns: ["127.0.0.1"]
+    networks:
+      link-uplink:
+        gw_priority: 100
+      sensors-ssh:
+        aliases: [redis]
+      sensors-rdp:
+        aliases: [redis]
+      sensors-telnet:
+        aliases: [redis]
+      sensors-web:
+        aliases: [redis]
+      sensors-redis:
+        aliases: [redis]
+      sensors-docker:
+        aliases: [redis]
+      sensors-mysql:
+        aliases: [redis]
+      sensors-mssql:
+        aliases: [redis]
+      sensors-adb:
+        aliases: [redis]
+      sensors-smb:
+        aliases: [redis]
+      sensors-sip:
+        aliases: [redis]
+      sensors-synology:
+        aliases: [redis]
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=1m
+    mem_limit: 48m
+    memswap_limit: 48m
+    cpus: 0.25
+    pids_limit: 32
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-m", "hubproxy.relay", "--health"]
+      interval: 30s
+      timeout: 30s
+      retries: 3
+      start_period: 60s
+    # no ports: the honeypot Redis keeps host port 6379 to itself
+
+networks:
+  # The one route out of a sensors host: sensorlink to the core's tunnel address. Masquerading on
+  # (the packets leave with the host's tunnel address), inter-container traffic off. The host
+  # firewall allows only new TCP to SENSORS_LINK_HOST:SENSORS_LINK_PORT from it.
+  link-uplink:
+    name: sp-linkup
+    enable_ipv6: false
+    driver_opts:
+      com.docker.network.bridge.name: sp-linkup
+      com.docker.network.bridge.enable_icc: "false"

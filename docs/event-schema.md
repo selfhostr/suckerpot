@@ -113,7 +113,7 @@ A reader checks `v` first. It rejects any version it does not know. Then it vali
 
 ## Publishing failures
 
-The publisher never raises an error into the sensor, because an attacker-facing handler must not crash or hang when the queue is unhealthy. If Redis refuses the write (for example when memory is full), the event is dropped and counted. The error is logged at most once every 30 seconds per error kind. There is no internal buffer.
+The publisher never raises an error into the sensor, because an attacker-facing handler must not crash or hang when the queue is unhealthy. If Redis refuses the write (for example when memory is full), the event is dropped and counted. The error is logged at most once every 30 seconds per error kind. There is no internal buffer. On the sensors host of a split node (`EVENTS_RETRY=1`, see [Split across two hosts](deployment.md#split-across-two-hosts)) a connection error is retried instead of dropped, while the sensor's bounded event queue holds what comes behind; a refusal by Redis is still dropped.
 
 ## Validation failures
 

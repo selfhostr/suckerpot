@@ -1,7 +1,7 @@
 [project]
 name = "suckerpot-hubproxy"
 version = "0.1.0"
-description = "SuckerPot hubproxy: allow-list CONNECT forward proxy for participant installs without a VPN"
+description = "SuckerPot hubproxy: allow-list CONNECT forward proxy for participant installs without a VPN, and the fixed-destination relay of split nodes"
 requires-python = ">=3.15"
 dependencies = []
 

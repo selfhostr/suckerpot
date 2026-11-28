@@ -46,6 +46,19 @@ fi
 
 exists() { ctr volume inspect "$1" > /dev/null 2>&1; }
 
+# A sensors host of a split node (M39) has no database and no backups: the empty-database check
+# and the ownership fixes below (made with the database image) do not apply there. Its volumes are
+# still created, so the compose file renders the same everywhere.
+role=${SUCKERPOT_ROLE:-$( (sed -n "s/^SUCKERPOT_ROLE=//p" "${ENV_FILE:-.env}" 2> /dev/null || true) | tail -n 1 | tr -d "\"' \r")}
+if [ "$role" = sensors ]; then
+  for v in "${volumes[@]}"; do
+    exists "$v" && continue
+    ctr volume create "$v" > /dev/null
+    echo "ensure-volumes: created $v"
+  done
+  exit 0
+fi
+
 if ! exists "${prefix}_db-data" && exists "${prefix}_backups"; then
   dumps=$(ctr run --rm --network none --cap-drop ALL --security-opt no-new-privileges:true \
     --user 70:70 --entrypoint sh -v "${prefix}_backups":/b:ro "$image" \

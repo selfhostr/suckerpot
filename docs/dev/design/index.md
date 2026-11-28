@@ -20,6 +20,7 @@ These are the design documents written before the larger milestones were built. 
 | [M36](m36.md) | Useful from the first node |
 | [M37](m37.md) | Trap packs for new CVEs |
 | [M38](m38.md) | Better abuse reports: measuring their effect, X-ARF v4, one mail per provider per day, a form queue (approved, not implemented yet) |
+| [M39](m39.md) | Split a node across two hosts: a core and a sensors host (implemented, waiting for review) |
 | [Podman](podman.md) | Podman as a second container engine (approved, not implemented yet) |
 | [Installer UX](installer-ux.md) | A shorter, clearer installer: fewer questions, a progress display, a plain mode (approved, not implemented yet) |
 
@@ -43,6 +44,7 @@ m34
 m36
 m37
 m38
+m39
 podman
 installer-ux
 ```

@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import asyncio
+import base64
+import ssl
 from datetime import UTC, datetime
 from typing import Any
 
@@ -9,6 +12,7 @@ from redis.exceptions import ResponseError
 from redis.exceptions import TimeoutError as RedisTimeoutError
 
 from suckerpot_common import Event, EventPublisher
+from suckerpot_common.publisher import PublisherConfigError
 
 
 def ev(i: int = 0) -> Event:
@@ -339,3 +343,128 @@ def test_budget_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("EVENTS_MAX_BYTES_BURST")
     p = EventPublisher.from_env()
     assert (p._rate, p._burst) == (200_000.0, 2_000_000.0)
+
+
+# --- Split nodes (M39): TLS to the core and retry over the link ---------------------------------
+
+CA_PEM = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n"
+CA_B64 = base64.b64encode(CA_PEM.encode()).decode()
+
+
+class FlakyRedis(FakeRedis):
+    """Fails the first ``n`` XADDs with ``exc``, then accepts."""
+
+    def __init__(self, exc: Exception, n: int) -> None:
+        super().__init__()
+        self.exc = exc
+        self.n = n
+        self.attempts = 0
+
+    async def xadd(self, *args: Any, **kwargs: Any) -> str:
+        self.attempts += 1
+        if self.attempts <= self.n:
+            raise self.exc
+        return await super().xadd(*args, **kwargs)
+
+
+def retrying(client: Any) -> tuple[EventPublisher, list[float]]:
+    slept: list[float] = []
+
+    async def sleep(seconds: float) -> None:
+        slept.append(seconds)
+
+    p = EventPublisher(host="unused", client=client, retry=True, sleep=sleep)
+    return p, slept
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [RedisConnectionError("refused"), RedisTimeoutError("timed out"), OSError("unreachable")],
+    ids=lambda e: type(e).__name__,
+)
+async def test_retry_keeps_the_event_through_a_link_outage(exc: Exception) -> None:
+    fake = FlakyRedis(exc, 6)
+    p, slept = retrying(fake)
+    assert await p.publish(ev()) is True
+    assert fake.attempts == 7
+    assert len(fake.calls) == 1
+    assert (p.published, p.dropped, p.retries) == (1, 0, 6)
+    # Backoff doubles from 0.5 s and is capped.
+    assert slept == [0.5, 1.0, 2.0, 4.0, 8.0, 15.0]
+    assert p.link_down_since is None
+    assert p.stats()["link_down"] is False
+
+
+async def test_retry_mode_still_drops_a_refusal() -> None:
+    p, slept = retrying(FailingRedis(ResponseError("OOM command not allowed")))
+    assert await p.publish(ev()) is False
+    assert slept == []
+    assert p.dropped_by_error == {"ResponseError": 1}
+
+
+async def test_retry_wait_is_cancellable() -> None:
+    p = EventPublisher(host="unused", client=FailingRedis(RedisConnectionError("x")), retry=True)
+    task = asyncio.create_task(p.publish(ev()))
+    await asyncio.sleep(0.05)
+    assert p.stats()["link_down"] is True
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+
+async def test_without_retry_a_link_error_still_drops() -> None:
+    p = pub(FailingRedis(RedisConnectionError("x")))
+    assert await p.publish(ev()) is False
+    assert p.retries == 0
+
+
+def test_from_env_defaults_are_todays_behaviour(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("REDIS_HOST", "redis")
+    for var in ("REDIS_TLS", "REDIS_TLS_CA", "EVENTS_RETRY", "EVENTS_SOCKET_TIMEOUT_S"):
+        monkeypatch.delenv(var, raising=False)
+    p = EventPublisher.from_env()
+    kw = p._redis.connection_pool.connection_kwargs
+    assert p._retry is False
+    assert kw["socket_timeout"] == 2.0
+    assert "ssl_ca_data" not in kw
+    assert p._redis.connection_pool.connection_class.__name__ == "Connection"
+
+
+def test_from_env_tls_and_retry(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("REDIS_HOST", "redis")
+    monkeypatch.setenv("REDIS_TLS", "1")
+    monkeypatch.setenv("REDIS_TLS_CA", CA_B64)
+    monkeypatch.setenv("EVENTS_RETRY", "1")
+    monkeypatch.setenv("EVENTS_SOCKET_TIMEOUT_S", "10")
+    p = EventPublisher.from_env()
+    pool = p._redis.connection_pool
+    kw = pool.connection_kwargs
+    assert pool.connection_class.__name__ == "SSLConnection"
+    assert kw["ssl_ca_data"] == CA_PEM
+    assert kw["ssl_cert_reqs"] == "required"
+    assert kw["ssl_check_hostname"] is True
+    assert kw["ssl_min_version"] == ssl.TLSVersion.TLSv1_2
+    assert kw["socket_timeout"] == 10.0
+    assert kw["socket_keepalive"] is True
+    assert p._retry is True
+
+
+@pytest.mark.parametrize("value", ["", "not base64!", base64.b64encode(b"hello").decode()])
+def test_from_env_refuses_a_bad_ca(monkeypatch: pytest.MonkeyPatch, value: str) -> None:
+    monkeypatch.setenv("REDIS_HOST", "redis")
+    monkeypatch.setenv("REDIS_TLS", "1")
+    monkeypatch.setenv("REDIS_TLS_CA", value)
+    with pytest.raises(PublisherConfigError):
+        EventPublisher.from_env()
+
+
+def test_socket_timeout_is_clamped(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("REDIS_HOST", "redis")
+    monkeypatch.setenv("EVENTS_SOCKET_TIMEOUT_S", "9999")
+    assert (
+        EventPublisher.from_env()._redis.connection_pool.connection_kwargs["socket_timeout"] == 60.0
+    )
+    monkeypatch.setenv("EVENTS_SOCKET_TIMEOUT_S", "nope")
+    assert (
+        EventPublisher.from_env()._redis.connection_pool.connection_kwargs["socket_timeout"] == 2.0
+    )
