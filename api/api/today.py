@@ -11,7 +11,7 @@ only an admin sees and only while form reports wait.
 The response is cached for a minute per app and ``include_benign`` value, because the page is the
 home screen and the queries behind it (first-seen values over 90 days) are not free.
 The form queue count is not cached: it is one small query, and a report marked as submitted leaves
-it at once.
+it at once. It counts providers as the queue groups its cards (``api.abuse_forms.queue_count``).
 
 ``GET /api/v1/stats/benign`` counts what the "hide research scanners" switch hides.
 """
@@ -27,7 +27,7 @@ from fastapi import APIRouter, Request
 from pydantic import BaseModel
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
-from suckerpot_db.form_queue import FormQueueCount, form_queue_count, form_queue_sentence
+from suckerpot_db.form_queue import FormQueueCount, form_queue_sentence
 from suckerpot_db.models import (
     BlocklistEntryRow,
     CampaignRow,
@@ -37,6 +37,7 @@ from suckerpot_db.models import (
 )
 from suckerpot_db.session_counts import sessions_count
 
+from api.abuse_forms import queue_count
 from api.auth import current_principal
 from api.benign import IncludeBenign, visible_sessions
 from api.deps import DbSession
@@ -563,7 +564,7 @@ async def today(
     principal = await current_principal(request)
     if principal is None or not principal.is_admin:
         return result
-    return with_form_queue(result, await form_queue_count(db))
+    return with_form_queue(result, await queue_count(db))
 
 
 @router.get("/stats/benign", response_model=BenignCount)

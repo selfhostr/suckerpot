@@ -211,19 +211,44 @@ def reply_out(row: AbuseReplyRow, report: uuid.UUID | None, admin: bool) -> Repl
     )
 
 
+async def kit_report_ids(db: AsyncSession, report_id: int) -> list[int]:
+    """The report and every report submitted with it in one form kit (``form_kit``, M38 section
+    6.11). A form desk quotes the kit's reference, the first report's token: its reply is linked
+    to that report and counts for all of them (ingest computes their outcomes the same way)."""
+    kit = await db.scalar(select(AbuseReportRow.form_kit).where(AbuseReportRow.id == report_id))
+    if kit is None:
+        return [report_id]
+    ids = (
+        await db.scalars(
+            select(AbuseReportRow.id)
+            .where(AbuseReportRow.form_kit == kit)
+            .order_by(AbuseReportRow.id)
+        )
+    ).all()
+    return sorted({report_id, *ids})
+
+
 async def replies_of_report(
     db: AsyncSession, report_id: int, public_id: uuid.UUID, admin: bool, limit: int = 20
 ) -> list[ReplyOut]:
-    """The latest replies of one report, newest first."""
+    """The latest replies of one report, newest first, with the replies to the other reports of
+    its form kit (each names the report it is linked to)."""
+    ids = await kit_report_ids(db, report_id)
     rows = (
         await db.scalars(
             select(AbuseReplyRow)
-            .where(AbuseReplyRow.report_id == report_id)
+            .where(AbuseReplyRow.report_id.in_(ids))
             .order_by(AbuseReplyRow.received_at.desc(), AbuseReplyRow.id.desc())
             .limit(limit)
         )
     ).all()
-    return [reply_out(r, public_id, admin) for r in rows]
+    others = await _report_ids(
+        db, {r.report_id for r in rows if r.report_id not in (None, report_id)}
+    )
+    return [
+        reply_out(r, public_id if r.report_id == report_id else others.get(r.report_id or 0), admin)
+        for r in rows
+    ]
 
 
 def _cursor(value: str) -> tuple[datetime, int]:

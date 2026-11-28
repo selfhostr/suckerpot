@@ -24,6 +24,7 @@ from suckerpot_reporting.forms import (
     guard_kit,
     main,
     merge_evidence,
+    provider_key,
     url_problem,
     validate,
 )
@@ -264,6 +265,21 @@ def test_match_by_mailbox_domain_first_then_asn_under_an_official_domain() -> No
 
 def b_entry(d: Directory) -> Any:
     return d.entries[1]
+
+
+def test_the_provider_of_a_form_queue_report() -> None:
+    d = validate(doc(entry()), TODAY)
+    # The entry that routed the recipient first, else its mailbox and the subjects' ASNs.
+    assert d.entry_for("example-hosting", None) is d.entries[0]
+    assert d.entry_for("gone", "abuse@example.net") is d.entries[0]
+    assert d.entry_for(None, "abuse@mail.example.net", [64500]) is d.entries[0]
+    assert d.entry_for(None, "abuse@unknown.example", [64500]) is None
+    assert d.entry_for(None, None) is None
+    # Two mailboxes of one directory provider are one provider; an unknown desk is its own.
+    assert d.provider_of(1, None, "abuse@example.net") == "entry:example-hosting"
+    assert d.provider_of(2, None, "noc@mail.example.net", [64500]) == "entry:example-hosting"
+    assert d.provider_of(3, None, "abuse@unknown.example") == "recipient:3"
+    assert provider_key(None, 7) == "recipient:7"
 
 
 # --- the kit ---------------------------------------------------------------------------------

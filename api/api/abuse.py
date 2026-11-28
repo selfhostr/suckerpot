@@ -85,7 +85,7 @@ from api.abuse_core import (
     settings_issues,
 )
 from api.abuse_outcomes import OutcomeOut, outcomes_for
-from api.abuse_replies import ReplyOut, replies_enabled, replies_of_report
+from api.abuse_replies import ReplyOut, kit_report_ids, replies_enabled, replies_of_report
 from api.abuse_replies import counts as reply_counts
 from api.abuse_smtp import SendState, same_day_response, send_state, sent_to_recipient_today
 from api.auth import Principal, current_principal
@@ -487,7 +487,9 @@ async def _kinds(db: AsyncSession, ids: list[int]) -> dict[int, dict[str, int]]:
 async def _source_outcomes(
     db: AsyncSession, report_id: int
 ) -> dict[tuple[str, str, str], tuple[str, str | None]]:
-    """The best outcome per source from verified replies still linked to this report (M38)."""
+    """The best outcome per source from verified replies still linked to this report, or to
+    another report of its form kit (M38)."""
+    kit = await kit_report_ids(db, report_id)
     rows = await db.execute(
         select(
             AbuseSubjectOutcomeRow.kind,
@@ -499,7 +501,7 @@ async def _source_outcomes(
         .join(AbuseReplyRow, AbuseReplyRow.id == AbuseSubjectOutcomeRow.reply_id)
         .where(
             AbuseSubjectOutcomeRow.report_id == report_id,
-            AbuseReplyRow.report_id == report_id,
+            AbuseReplyRow.report_id.in_(kit),
             AbuseReplyRow.verified.is_(True),
             AbuseReplyRow.classification != "bounce",
         )

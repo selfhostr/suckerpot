@@ -1,7 +1,8 @@
 """What came of a report (design M26, section 8). Pure derivation plus the ingest-side upkeep.
 
 Only verified replies count (O7): a reply nobody vouched for is shown to the owner but never
-changes the automatic outcome. The owner's override (``manual_outcome``) lives in other columns
+changes the automatic outcome. A reply to a form kit counts for every report submitted in that
+kit (``abuse_reports.form_kit``). The owner's override (``manual_outcome``) lives in other columns
 that this module cannot write (column grants).
 """
 
@@ -106,18 +107,29 @@ ON CONFLICT (report_id) DO NOTHING
 # Reports whose replies changed since their outcome was last computed: a new or reviewed reply,
 # or a different number of replies (one moved away). Least recently computed first, so a busy
 # old report can never starve a newer one. A recompute always stamps ``auto_updated_at``.
+# The replies of a report count for it and for every report submitted with it in one form kit
+# (M38 section 6.11, ``abuse_reports.form_kit``): a form desk answers the kit's reference, the
+# token of its first report only. ``LOAD_REPLIES`` reads the same set.
 CANDIDATES = """
-SELECT o.report_id FROM abuse_report_outcomes o
-WHERE EXISTS (SELECT 1 FROM abuse_replies p WHERE p.report_id = o.report_id
+SELECT o.report_id FROM abuse_report_outcomes o JOIN abuse_reports r ON r.id = o.report_id
+WHERE EXISTS (SELECT 1 FROM abuse_replies p
+              WHERE (p.report_id = r.id OR p.report_id IN
+                     (SELECT k.id FROM abuse_reports k WHERE k.form_kit = r.form_kit))
               AND (o.auto_updated_at IS NULL OR p.processed_at > o.auto_updated_at
                    OR p.reviewed_at > o.auto_updated_at))
-   OR o.reply_count <> (SELECT count(*) FROM abuse_replies p WHERE p.report_id = o.report_id)
+   OR o.reply_count <> (SELECT count(*) FROM abuse_replies p
+                        WHERE p.report_id = r.id OR p.report_id IN
+                              (SELECT k.id FROM abuse_reports k WHERE k.form_kit = r.form_kit))
 ORDER BY o.auto_updated_at NULLS FIRST, o.report_id LIMIT :n
 """
 TOUCH_ROW = "UPDATE abuse_report_outcomes SET auto_updated_at = now() WHERE report_id = :r"
 LOAD_REPLIES = """
-SELECT classification, received_at, verified, reviewed_at IS NOT NULL AS reviewed, ticket_id
-FROM abuse_replies WHERE report_id = :r ORDER BY received_at, id LIMIT 1000
+SELECT p.classification, p.received_at, p.verified, p.reviewed_at IS NOT NULL AS reviewed,
+       p.ticket_id
+FROM abuse_reports r
+JOIN abuse_replies p ON p.report_id = r.id OR p.report_id IN
+     (SELECT k.id FROM abuse_reports k WHERE k.form_kit = r.form_kit)
+WHERE r.id = :r ORDER BY p.received_at, p.id LIMIT 1000
 """
 SINCE = "SELECT auto_updated_at FROM abuse_report_outcomes WHERE report_id = :r"
 LOAD_ROW = """

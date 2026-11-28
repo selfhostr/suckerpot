@@ -582,6 +582,11 @@ BEGIN
             EXECUTE format('GRANT UPDATE (submitted_at) ON abuse_report_subjects TO %I', r);
             EXECUTE format('GRANT DELETE ON abuse_report_subjects TO %I', r);
         END IF;
+        IF to_regprocedure('public.abuse_reports_form_kit_guard()') IS NOT NULL THEN
+            -- 0043: the reports submitted together in one form kit share an id, set once in
+            -- the update that marks them sent by form (trigger).
+            EXECUTE format('GRANT UPDATE (form_kit) ON abuse_reports TO %I', r);
+        END IF;
         EXECUTE format(
             'GRANT UPDATE (status, notes, options, reviewed_at, reviewed_by, reviewed_revision, '
             'sent_at, sent_by, closed_at, closed_by) ON abuse_reports TO %I', r);

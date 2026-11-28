@@ -9,7 +9,8 @@ mails the node sent.
 
 One kit per provider: the open form reports of one provider (its directory entry, else its
 recipient) are shown as one card with one kit, and "Submitted" on it marks every report of the
-group. The kit's reference (``ref <token>``) is the token of the group's first report.
+group. The kit's reference (``ref <token>``) is the token of the group's first report; the reports
+sent together share ``form_kit``, so a reply to the kit counts for each of them.
 
 Every field of the kit, its evidence file and the fill data of the browser helper pass the
 identity guard on their own and together (``suckerpot_reporting.forms.guard_kit``) right before
@@ -38,6 +39,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import func, select, text, update
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
+from suckerpot_db.form_queue import FormQueueCount, FormQueueRow, form_queue_count
 from suckerpot_db.models import (
     AbuseRecipientRow,
     AbuseReportRow,
@@ -56,6 +58,7 @@ from suckerpot_reporting.forms import (
     guard_kit,
     in_domains,
     merge_evidence,
+    provider_key,
     url_problem,
 )
 
@@ -63,8 +66,6 @@ from api import audit as audit_db
 from api.abuse import (
     GuardOut,
     RecipientOut,
-    _asns_of,
-    _domain_of,
     _load,
     _recipient_out,
     own_domains,
@@ -246,8 +247,27 @@ def _no_store(model: BaseModel, status: int = 200) -> Response:
 
 def entry_of(rec: AbuseRecipientRow, asns: list[int | None]) -> FormEntry | None:
     """The directory entry of a recipient: the one that routed it, else by mailbox and ASN."""
-    d = directory()
-    return d.by_id(rec.form_entry) or d.match(_domain_of(rec.override_mailbox or rec.mailbox), asns)
+    return directory().entry_for(rec.form_entry, rec.override_mailbox or rec.mailbox, asns)
+
+
+def _report_asns(evidence: dict[str, object]) -> list[int | None]:
+    """The ASNs of a stored report's subjects (``FORM_QUEUE_ROWS_SQL`` reads the same)."""
+    subjects = evidence.get("subjects") if isinstance(evidence, dict) else None
+    return [
+        s["asn"]
+        for s in (subjects if isinstance(subjects, list) else [])
+        if isinstance(s, dict) and isinstance(s.get("asn"), int) and s["asn"] >= 0
+    ]
+
+
+def _queue_provider(row: FormQueueRow) -> str:
+    return directory().provider_of(row.recipient_id, row.form_entry, row.mailbox, row.asns)
+
+
+async def queue_count(db: AsyncSession) -> FormQueueCount:
+    """The form reports still to submit and their providers, grouped as the queue's cards (the
+    Today page shows it)."""
+    return await form_queue_count(db, _queue_provider)
 
 
 def _host(url: str) -> str:
@@ -307,7 +327,7 @@ class Member:
     def provider_key(self) -> str:
         """Reports of one directory entry share a kit (several mailboxes of one provider); a
         desk the directory does not know is its own provider."""
-        return f"entry:{self.entry.id}" if self.entry is not None else f"recipient:{self.rec.id}"
+        return provider_key(self.entry, self.rec.id)
 
 
 def group_members(members: Sequence[Member]) -> list[list[Member]]:
@@ -365,8 +385,7 @@ async def _members(db: AsyncSession) -> list[Member]:
         n, stale = counts.get(row.id, (0, 0))
         if n == 0:
             continue
-        asns: list[int | None] = [a.asn for a in _asns_of(row.evidence)]
-        out.append(Member(row, rec, n, stale, entry_of(rec, asns)))
+        out.append(Member(row, rec, n, stale, entry_of(rec, _report_asns(row.evidence))))
     return out
 
 
@@ -650,9 +669,22 @@ async def mark_submitted(
         return error(422, "Tick at least one address.", "no_subjects")
     if not ticked <= every:
         return error(409, "The report changed while you were reading it.", "unknown_subject")
+    if len(group) > 1 and not keys_of[group[0][0].id] & ticked:
+        # The kit's description ends with the first report's reference: a submission without
+        # it would leave that report open, and a reply quoting the reference would find a
+        # report that was never sent instead of the kit.
+        return error(
+            422,
+            "Tick at least one address of the first report of this kit: the form's description "
+            "names that report.",
+            "kit_lead_not_ticked",
+        )
     principal = await current_principal(request)
     actor = principal.username if principal else "anonymous"
     now = datetime.now(UTC)
+    # The reports sent here share the kit's id: a reply that quotes the kit's reference (the
+    # first report's token) counts for every one of them (ingest, replies).
+    kit = uuid.uuid4()
     revisions = {r.id: r.revision for r, _ in group}
     # Lock the reports (in id order): a rebuild that comes in now waits, then finds them no
     # longer drafts.
@@ -694,7 +726,9 @@ async def mark_submitted(
             res = await db.execute(
                 update(AbuseReportRow)
                 .where(AbuseReportRow.id == r.id, AbuseReportRow.status == "reviewed")
-                .values(status="sent", sent_at=now, sent_by=actor[:120], sent_via="form")
+                .values(
+                    status="sent", sent_at=now, sent_by=actor[:120], sent_via="form", form_kit=kit
+                )
             )
         except DBAPIError:
             await db.rollback()

@@ -112,6 +112,20 @@ async def link_sources(
     return len(linked)
 
 
+KIT_REPORTS = """
+SELECT k.id FROM abuse_reports r
+JOIN abuse_reports k ON k.id = r.id OR k.form_kit = r.form_kit
+WHERE r.id = :r ORDER BY k.id
+"""
+
+
+async def kit_reports(session: AsyncSession, report_id: int) -> list[int]:
+    """The report and every report submitted with it in one form kit (M38 section 6.11): a
+    form desk quotes the kit's reference, the token of its first report only."""
+    rows = (await session.execute(text(KIT_REPORTS), {"r": report_id})).scalars().all()
+    return [int(r) for r in rows] or [report_id]
+
+
 @dataclass(frozen=True, slots=True)
 class Stored:
     status: str  # stored | duplicate | dropped | not_sent
@@ -226,14 +240,16 @@ async def store_reply(
         outcome=verdict.outcome,
         rule_id=verdict.rule_id,
     )
-    # Per-source outcomes (M38): verified replies only; a bounce is about the whole mail.
+    # Per-source outcomes (M38): verified replies only; a bounce is about the whole mail. A
+    # reply to a form kit speaks for the sources of every report submitted in it.
     if verified and found.report_id is not None and verdict.outcome != "bounce":
-        await link_sources(
-            session,
-            reply_id=int(row.id),
-            report_id=found.report_id,
-            found=found,
-            reply=reply,
-            ticket=verdict.ticket_id,
-        )
+        for report_id in await kit_reports(session, found.report_id):
+            await link_sources(
+                session,
+                reply_id=int(row.id),
+                report_id=report_id,
+                found=found,
+                reply=reply,
+                ticket=verdict.ticket_id,
+            )
     return Stored("stored", int(row.id), found.report_id, found.report_id is not None)

@@ -14,9 +14,10 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
-from suckerpot_db.form_queue import FormQueueCount, form_queue_count
+from suckerpot_db.form_queue import FormQueueCount, FormQueueRow, form_queue_count
 from suckerpot_db.session_counts import sql_sessions_count
 
+from ingest.abuse.forms import directory
 from ingest.alerts.text import clean_text, defang
 
 REAL = (
@@ -247,8 +248,14 @@ async def collect(session: AsyncSession, week_start: date, tz_name: str) -> dict
         hosts=hosts,
         cves=cves,
         # Not bound to the week: what still waits in the form queue when the report is built.
-        form_queue=await form_queue_count(session),
+        form_queue=await form_queue_count(session, _queue_provider),
     )
+
+
+def _queue_provider(row: FormQueueRow) -> str:
+    """The provider of a form report, as the queue groups its cards (one directory provider
+    with several abuse mailboxes is one provider)."""
+    return directory().provider_of(row.recipient_id, row.form_entry, row.mailbox, row.asns)
 
 
 def form_queue_count_text(count: FormQueueCount) -> str:

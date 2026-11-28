@@ -1110,6 +1110,8 @@ class AbuseReportRow(Base):
     sent_xarf: Mapped[list[dict[str, Any]] | None] = mapped_column(JSONB)
     # M38 P3 (0041): the Monday (UTC) of the ISO week of a form report.
     week: Mapped[date | None] = mapped_column(Date)
+    # 0043: shared by the reports submitted together in one form kit, set once when sent.
+    form_kit: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
 
 
 class AbuseReportSubjectRow(Base):

@@ -77,11 +77,11 @@ def revisions() -> dict[str, tuple[str | None, str]]:
     return out
 
 
-def test_the_chain_is_linear_up_to_0043() -> None:
+def test_the_chain_is_linear_up_to_0044() -> None:
     revs = revisions()
     assert len(revs) == len({d for d, _ in revs.values()})  # no two revisions share a parent
     heads = set(revs) - {d for d, _ in revs.values() if d}
-    assert heads == {"0043"}
+    assert heads == {"0044"}
     for n in range(11, 23):
         assert revs[f"{n:04d}"][0] == f"{n - 1:04d}"
     # 0023 and 0024 were never released; 0025 (M28) is chained on 0022.
@@ -121,6 +121,8 @@ def test_the_chain_is_linear_up_to_0043() -> None:
     assert revs["0042"][0] == "0041"
     # The node-side hub epoch fence, kept across restarts (M40 follow-up), follows 0042.
     assert revs["0043"][0] == "0042"
+    # Reports submitted together in one form kit follow 0043.
+    assert revs["0044"][0] == "0043"
 
 
 def test_every_new_revision_has_a_downgrade() -> None:
@@ -787,3 +789,23 @@ def test_form_preferred_migration_and_grants() -> None:
     # Ingest learns the hint; the API only reads it.
     assert "form_preferred" in _update_columns(_GRANTS_INGEST, "abuse_recipients")
     assert "form_preferred" not in _update_columns(_GRANTS_API, "abuse_recipients")
+
+
+def test_form_kit_migration_and_grants() -> None:
+    script = (VERSIONS / "0044_form_kit.py").read_text()
+    code = script.split("def upgrade", 1)[1].split("def downgrade", 1)[0]
+    assert "ADD COLUMN form_kit uuid" in code
+    # Set once, by the update that marks a form report sent by form.
+    guard = " ".join(script.split("KIT_GUARD", 1)[1].split())
+    assert "OLD.form_kit IS NULL AND OLD.status <> 'sent' AND NEW.status = 'sent'" in guard
+    assert "AND NEW.sent_via = 'form'" in guard
+    assert "op.execute(KIT_GUARD)" in code
+    # The backfill id is derived from the submission, never random per row.
+    assert "md5(sent_at::text" in code and "gen_random_uuid" not in code
+    # Only the small reports table is touched.
+    for big in ("events", "sessions", "indicators", "indicator_sessions"):
+        assert not re.search(rf"\b(TABLE|ON|INTO|FROM|UPDATE)\s+{big}\b", code), big
+    assert "DROP COLUMN IF EXISTS form_kit" in script.split("def downgrade", 1)[1]
+    # The API records the kit; ingest only reads it.
+    assert "form_kit" in _update_columns(_GRANTS_API, "abuse_reports")
+    assert "form_kit" not in _update_columns(_GRANTS_INGEST, "abuse_reports")

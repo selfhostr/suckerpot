@@ -217,7 +217,7 @@ Administrators can clear either flag from the report page, or send a desk to the
 
 ### Replies to form submissions
 
-A desk usually answers a form with a ticket mail to the address you typed in the form. Such a reply is matched like any other: by the `ref <token>` line when the desk quotes the description, by the sender's domain when exactly one recent report went there (a submitted form report counts as sent), or by its ticket number. Its outcome then shows on the form report, and per source when it names some of them.
+A desk usually answers a form with a ticket mail to the address you typed in the form. Such a reply is matched like any other: by the `ref <token>` line when the desk quotes the description, by the sender's domain when exactly one recent report went there (a submitted form report counts as sent, and the reports submitted in one kit count as one), or by its ticket number. Its outcome then shows on the form report, and per source when it names some of them. A kit that covered several reports of one provider is answered as one: its `ref <token>` is the token of its first report, the reply is linked to that report, and its outcome counts for every report submitted in the same kit (each report page lists the reply). Kits submitted before this version are recognised by their shared submission time.
 
 SuckerPot never closes a report by itself. A "resolved" outcome does not close it. You decide when to close.
 

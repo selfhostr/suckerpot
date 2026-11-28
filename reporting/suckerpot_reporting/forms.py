@@ -321,11 +321,37 @@ class Directory:
                     return e
         return None
 
+    def entry_for(
+        self, form_entry: str | None, mailbox: str | None, asns: Iterable[int | None] = ()
+    ) -> FormEntry | None:
+        """The entry of a recipient: the one that routed it (``form_entry``), else by its mailbox
+        address and the ASNs of its subjects (``match``)."""
+        domain = mailbox.rsplit("@", 1)[1] if mailbox and "@" in mailbox else None
+        return self.by_id(form_entry) or self.match(domain, asns)
+
+    def provider_of(
+        self,
+        recipient_id: int,
+        form_entry: str | None,
+        mailbox: str | None,
+        asns: Iterable[int | None] = (),
+    ) -> str:
+        """The form queue's provider of a recipient (``provider_key``)."""
+        return provider_key(self.entry_for(form_entry, mailbox, asns), recipient_id)
+
     def stale_entries(self, today: date) -> tuple[FormEntry, ...]:
         return tuple(e for e in self.entries if e.stale(today))
 
     def to_json(self) -> dict[str, Any]:
         return {"schema": SCHEMA, "entries": [e.to_json() for e in self.entries]}
+
+
+def provider_key(entry: FormEntry | None, recipient_id: int) -> str:
+    """Who a form report goes to, for the form queue: one card (one kit) per provider. Reports of
+    one directory entry share it (several abuse mailboxes of one provider); a desk the directory
+    does not know is its own provider. The queue, the Today page and the weekly report all count
+    providers with this key."""
+    return f"entry:{entry.id}" if entry is not None else f"recipient:{recipient_id}"
 
 
 def _as_date(value: object) -> date | None:
