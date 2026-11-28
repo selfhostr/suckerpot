@@ -178,6 +178,17 @@ async def test_the_node_version_is_stored_and_listed(env: Env) -> None:
     assert await cli("status") == 0
     assert cli.lines[0] == "role: active (primary)"
     assert any(x.startswith("node versions: ") and "0.16.0 1" in x for x in cli.lines)
+    # The fleet view per version: newest first, a release before its candidate, none last.
+    rc = await b.call("POST", "/v1/observations?version=0.16.0-rc.1", batch("2026-10-30"))
+    assert rc.status == 200, rc.json
+    assert await cli("node", "list", "--versions") == 0
+    assert cli.lines[0] == "version\tnodes\tactive\tdormant" and len(cli.lines) == 5
+    assert [x.split("\t")[:2] for x in cli.lines[1:4]] == [
+        ["0.16.0", "1"], ["0.16.0-rc.1", "1"], ["-", "1"]
+    ]  # fmt: skip
+    assert all(int(n) == int(a) + int(d) for _, n, a, d in (x.split("\t") for x in cli.lines[1:4]))
+    assert cli.lines[4].startswith("3 node(s), ")
+    assert not any(x.startswith(a.fingerprint) for x in cli.lines)
 
 
 async def test_promote_refuses_a_hub_that_is_not_a_replica(env: Env, env_factory: Any) -> None:

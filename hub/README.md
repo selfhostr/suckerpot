@@ -626,7 +626,7 @@ docker compose run --rm hub-admin <command>
 | `never remove <value>` | Removes a value from the never-list |
 | `never list` | Lists the never-list |
 | `node suspend <fingerprint>` / `node unsuspend <fingerprint>` | Suspends or restores a node |
-| `node list [--inactive DAYS]` | Lists the members, oldest contact first: fingerprint, pseudonym, day joined, day of the last request, day of the last batch, the SuckerPot version sent with the last batch (`-` for older nodes and source builds), `active` or `dormant` (plus the standing when it is not `active`) and the day it expires. `--inactive DAYS` keeps the nodes with no request for at least DAYS days |
+| `node list [--inactive DAYS] [--versions]` | Lists the members, oldest contact first: fingerprint, pseudonym, day joined, day of the last request, day of the last batch, the SuckerPot version sent with the last batch (`-` for older nodes and source builds), `active` or `dormant` (plus the standing when it is not `active`) and the day it expires. `--inactive DAYS` keeps the nodes with no request for at least DAYS days. `--versions` prints, instead of the nodes, one line per version (newest first, `-` last) with how many of the listed nodes run it and how many of those are active and dormant: the view to follow a release through the fleet |
 | `node expire <fingerprint>... [--yes]` | Expires members at once, the same deletion as the automatic expiry and as a leave. It shows them and asks you to type `expire N`; `--yes` skips the question (needed without a terminal). Audited with the count only |
 | `stats` | Prints the figures |
 | `status` | The role (`active` or `standby`, and why: `primary`, `replica`, `fenced` or `unfinished promotion`), the promotion epoch, the replication state (on a standby: receiver, received and replayed WAL, lag; on a primary: connected standbys and replication slots) and the number of nodes per SuckerPot version |
@@ -867,7 +867,8 @@ The same steps work in the other direction: either host can be the primary, as l
 
 - The failover is manual on purpose: nobody is woken up, and nodes wait (`hub_unreachable`) until someone promotes the standby.
 - Replication is asynchronous: the last seconds before a crash can be lost.
-- A node starts on the first listed hub without asking which one is active, and checks the epochs a few minutes later. A node that restarts while an unfenced old primary answers can therefore send to it for those minutes. The fence of step 2 prevents this.
+- A node keeps the highest epoch it has seen per hub key in its database and, once it knows one, checks every hub before its first call after a restart, so it no longer sends to an unfenced old primary in the minutes after a restart (nodes from v0.16.0 still can, until they update). Keep the fence of step 2 anyway: a node that never saw the promotion is protected by it alone.
+- Never put a hub rebuilt from nothing (epoch 1) back into service with a key nodes already pin: nodes that saw a higher epoch refuse it. Restore from a dump and bump the epoch above the highest one in use, or give the hub a new key in a release.
 - Any pinned key may sign for any listed hub: a stolen standby key can impersonate the primary too, and could claim a very high epoch or feed serial. Keys are as sensitive on both hosts (see [M40](../docs/dev/design/m40.md#8-privacy-and-trust)).
 - Participant nodes without a VPN reach the standby only once an update has rebuilt their `hubproxy` allow-list (automatic with the release that ships it).
 
