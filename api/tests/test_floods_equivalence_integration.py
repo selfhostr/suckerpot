@@ -437,10 +437,14 @@ async def test_live_counters_and_one_minute_sessions_are_equal_after_folding(
     owner: AsyncEngine,
 ) -> None:
     now = datetime.now(UTC).replace(microsecond=0)
+    # All 25 sessions in the last minute AND in one hour bucket: folding needs 20 sessions per
+    # (source, sensor, hour), so a run in the first 40 seconds of an hour must not split them.
+    first = max(now - timedelta(seconds=40), now.replace(minute=0, second=0))
+    step = (now - first) / 25
     seed = Seed()
     for i in range(25):
         seed.session(
-            f"lv-{i:02d}", "rdp", FLOODER, now - timedelta(seconds=40 - i), _evs([("a", f"p{i}")]),
+            f"lv-{i:02d}", "rdp", FLOODER, first + step * i, _evs([("a", f"p{i}")]),
             tags=["credential-stuffing"], geo=NL,
         )  # fmt: skip
     await seed.write(owner)
