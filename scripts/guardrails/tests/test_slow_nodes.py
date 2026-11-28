@@ -53,15 +53,23 @@ def test_leftovers_of_an_interrupted_recreate_are_removed(sandbox: Sandbox) -> N
 def test_ctrl_c_never_cuts_a_restart_in_half(sandbox: Sandbox) -> None:
     sandbox.write_env("COMPOSE_PROJECT_NAME=suckerpot\nSUCKERPOT_VOLUME_PREFIX=suckerpot\n")
     for keep_going in ("0", "1"):
+        started = sandbox.root / f"started-{keep_going}"
         done = sandbox.root / f"finished-{keep_going}"
-        # The real sleep: the step takes 3 s; Ctrl-C reaches the whole foreground group after 1 s.
+        # The real sleep: the step takes 3 s. Ctrl-C reaches the whole foreground group once the
+        # step has started (stack_run sets its trap right after it starts the step), not after a
+        # fixed delay: on a loaded machine the setup before the step can take longer than that.
         proc = snippet(
             sandbox,
-            f"stack_run 'Restarting ingest' bash -c '/usr/bin/sleep 3; touch {done}'; "
+            f"stack_run 'Restarting ingest' bash -c 'touch {started}; /usr/bin/sleep 3; "
+            f"touch {done}'; "
             'echo "rc=$? interrupted=$STACK_INTERRUPTED"',
             STACK_EXIT_ON_INTERRUPT="0" if keep_going == "0" else "1",
         )
-        time.sleep(1.0)
+        deadline = time.monotonic() + 30
+        while not started.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert started.exists(), "the step never started"
+        time.sleep(0.5)  # the trap is set right after the step is started
         os.killpg(proc.pid, signal.SIGINT)
         out, _ = proc.communicate(timeout=60)
         assert done.exists(), out  # the step ran to its end
