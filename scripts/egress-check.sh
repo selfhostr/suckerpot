@@ -24,7 +24,8 @@
 #   sensors host  there is no egress to check (no VPN, no ingest): every mode runs the sensor
 #                 isolation checks, plus: no sensor reaches the core's tunnel address directly
 #                 (only through sensorlink), and sensorlink resolves no outside name and opens no
-#                 connection to the internet
+#                 connection to the internet (a FAIL with or without the host firewall: a split
+#                 node needs its link rules)
 set -uo pipefail
 cd "$(dirname "$0")/.."
 # shellcheck source=scripts/lib/env.sh
@@ -91,9 +92,10 @@ probe_ok() { grep -qx "$1 yes" <<< "$out"; }
 
 # relay_checks SERVICE: a link relay (M39: corelink, sensorlink) resolves no outside name and opens
 # no connection to the internet. Its uplink is routed, so the second one rests on the host
-# firewall (--core-link, --sensors-link): a FAIL when it is in force, a NOTE without it.
+# firewall (--core-link, --sensors-link), which a split node needs: a way out is a FAIL, firewall
+# or not.
 relay_checks() {
-  local svc=$1 host_strict=$2
+  local svc=$1
   if ! dc ps --status running --format '{{.Service}}' 2>/dev/null | grep -qx "$svc"; then
     fail "$svc is running"
     return 0
@@ -107,10 +109,8 @@ relay_checks() {
   if probe_ok "resolve:$PROBE_NAME"; then fail "$svc: cannot resolve outside names"; else pass "$svc: cannot resolve outside names"; fi
   if ! probe_ok "connect:$PROBE_IP:443"; then
     pass "$svc: no connection to the internet"
-  elif [ "$host_strict" = 1 ]; then
-    fail "$svc: no connection to the internet"
   else
-    note "$svc: reaches the internet; install the host firewall with its link option (docs/deployment.md, \"Split across two hosts\") to close that"
+    fail "$svc: no connection to the internet (install the host firewall with its link option: docs/deployment.md, \"Split across two hosts\")"
   fi
 }
 
@@ -168,7 +168,7 @@ isolation_checks() {
     else
       fail "no sensor runs on the core (running: ${sensors[*]}; just up removes them)"
     fi
-    relay_checks corelink "$host_strict"
+    relay_checks corelink
     note "the sensors are checked on the sensors host: run just egress-check there"
     return 0
   fi
@@ -265,7 +265,7 @@ isolation_checks() {
       fi
     fi
   done
-  [ "$role" != sensors ] || relay_checks sensorlink "$host_strict"
+  [ "$role" != sensors ] || relay_checks sensorlink
 }
 
 role=$(node_role)

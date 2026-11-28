@@ -222,6 +222,7 @@ def test_check_role_accepts_the_three_layouts(tmp_path: Path) -> None:
         ({**CORE_ENV, "SENSORS_LINK_PORT": "2200", "ADMIN_SSH_PORT": "2200"}, "admin SSH"),
         ({**CORE_ENV, "SENSORS_LINK_TLS_KEY": ""}, "SENSORS_LINK_TLS_KEY is missing"),
         ({**CORE_ENV, "SUCKERPOT_STACK_MODE": "participant"}, "full install"),
+        ({**CORE_ENV, "COMPOSE_PROFILES": "egress,remote-sensors"}, "remote-sensors"),
         ({**SENSORS_ENV, "COMPOSE_PROFILES": "egress"}, "COMPOSE_PROFILES must be empty"),
         ({**SENSORS_ENV, "SENSORS_LINK_HOST": "core.example.org"}, "SENSORS_LINK_HOST"),
         ({**SENSORS_ENV, "SENSORS_LINK_CA": ""}, "SENSORS_LINK_CA is missing"),
@@ -746,7 +747,7 @@ def test_export_carries_a_trap_pack_key_override_and_import_takes_it(
     sandbox: Sandbox, tmp_path: Path
 ) -> None:
     """The pack PUBLIC key: the sensors host's web sensor verifies with it."""
-    key = "RWQpublictrapkeyAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    key = PACK_KEY
     sandbox.write_env(
         _core_env()
         + f"TRAP_PACK_KEY={key}\nSUCKERPOT_ROLE=core\nSENSORS_LINK_BIND=192.0.2.1\n"
@@ -761,6 +762,43 @@ def test_export_carries_a_trap_pack_key_override_and_import_takes_it(
     proc = sandbox.run("scripts/split.sh", "import", str(exported))
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert _env(sandbox.root / ".env")["TRAP_PACK_KEY"] == key
+
+
+# A minisign public key ("Ed", key id, Ed25519 key) and the start of a secret key line, which
+# also begins with "RW" (fake values).
+PACK_KEY = "RWQHBwcHBwcHBwABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4f"  # gitleaks:allow (a fake public key)
+SECRET_LIKE = "RWRTY0Iy" + "A" * 140  # gitleaks:allow (a fake value: the test checks it is refused)
+
+
+@pytest.mark.parametrize("bad", [SECRET_LIKE, PACK_KEY[:-1], PACK_KEY + "AAAA", "<TRAP_PACK_KEY>"])
+def test_export_refuses_a_trap_pack_key_that_is_not_a_public_key(
+    sandbox: Sandbox, bad: str
+) -> None:
+    sandbox.write_env(
+        _core_env()
+        + f"TRAP_PACK_KEY={bad}\nSUCKERPOT_ROLE=core\nSENSORS_LINK_BIND=192.0.2.1\n"
+        + "COMPOSE_FILE=docker-compose.yml:docker-compose.core.yml\n"
+    )
+    out = sandbox.root / "sp-sensors.env"
+    proc = sandbox.run("scripts/split.sh", "export", str(out))
+    assert proc.returncode != 0
+    assert "not a minisign public key" in proc.stderr
+    assert not out.exists()
+    assert bad not in proc.stdout + proc.stderr
+
+
+def test_import_refuses_a_trap_pack_key_that_is_not_a_public_key(
+    sandbox: Sandbox, tmp_path: Path
+) -> None:
+    out, proc = _exported(sandbox)
+    assert proc.returncode == 0, proc.stderr
+    bad = tmp_path / "sp-sensors.env"
+    bad.write_text(out.read_text() + f"TRAP_PACK_KEY={SECRET_LIKE}\n")
+    (sandbox.root / ".env").unlink()
+    proc = sandbox.run("scripts/split.sh", "import", str(bad))
+    assert proc.returncode != 0
+    assert "not a minisign public key" in proc.stderr
+    assert not (sandbox.root / ".env").exists()
 
 
 def test_import_points_at_the_trap_bundle_that_came_along(sandbox: Sandbox, tmp_path: Path) -> None:
@@ -808,6 +846,7 @@ def test_traps_import_checks_in_the_web_sensor_image_with_no_network(
         "--read-only",
         "--cap-drop ALL",
         "--user 10001:10001",
+        "--memory 128m --memory-swap 128m --pids-limit 32",
         "-v demo_trap-packs:/traps ",
         "local/demo-sensor-web:v0.8.0 python -I -c",
     ):

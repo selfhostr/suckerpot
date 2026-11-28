@@ -68,6 +68,15 @@ valid_ipv4() {
   ((10#$1 != 0 && 10#$1 != 127 && 10#$1 < 224))
 }
 
+# A minisign PUBLIC key: "RW" and base64 of 42 bytes starting with "Ed" (algorithm), then the key id
+# and the Ed25519 key. A secret key line also starts with "RW", but is far longer: it is refused.
+valid_pack_pubkey() {
+  local raw
+  [[ $1 =~ ^RW[A-Za-z0-9+/]{54}$ ]] || return 1
+  raw=$(printf '%s' "$1" | base64 -d 2> /dev/null | od -An -c -N 2 | tr -d ' \n') || return 1
+  [ "$raw" = Ed ] && [ "$(printf '%s' "$1" | base64 -d 2> /dev/null | wc -c)" -eq 42 ]
+}
+
 need_env() { [ -f .env ] || die ".env not found: SuckerPot is not installed in this folder"; }
 
 # Rewrites COMPOSE_FILE without either role overlay, then adds the one of ROLE (if any).
@@ -214,6 +223,8 @@ cmd_export() {
   done
   [ ! -e "$file" ] || [ "$force" = 1 ] || die "$file exists (--force replaces it)"
   [ ! -e "$file.traps.json" ] || [ "$force" = 1 ] || die "$file.traps.json exists (--force replaces it)"
+  value=$(env_get TRAP_PACK_KEY)
+  [ -z "$value" ] || valid_pack_pubkey "$value" || die "TRAP_PACK_KEY in .env is not a minisign public key (RW... of 56 characters); nothing was exported"
   caller_umask=$(umask)
   umask 077
   # A fresh name next to the target (never a fixed FILE.tmp another user could have planted).
@@ -329,6 +340,7 @@ cmd_traps_import() {
   trap "rm -f '$err'" EXIT
   out=$(ctr run --rm -i --network none --read-only --cap-drop ALL --security-opt no-new-privileges:true \
     --user 10001:10001 --tmpfs /tmp:rw,noexec,nosuid,nodev,size=1m \
+    --memory 128m --memory-swap 128m --pids-limit 32 \
     -e TRAP_PACK_KEY="$(env_get TRAP_PACK_KEY)" -e TRAP_SIG_B64="$(base64 -w0 < "$sig")" \
     -v "$volume:/traps" "$image" python -I -c "$(cat scripts/lib/trap_install.py)" < "$file" 2> "$err") || true
   out=$(printf '%s\n' "$out" | tail -n 1)
@@ -372,6 +384,9 @@ cmd_import() {
     name=${line%%=*}
     [[ $name =~ ^[A-Z][A-Z0-9_]*$ ]] && [ "$name" != "$line" ] || die "$file has a line that is not NAME=value"
     [ -n "${allowed[$name]:-}" ] || die "$file sets $name, which a sensors host never receives; nothing was changed"
+    if [ "$name" = TRAP_PACK_KEY ] && ! valid_pack_pubkey "${line#*=}"; then
+      die "$file sets TRAP_PACK_KEY to something that is not a minisign public key; nothing was changed"
+    fi
   done < "$file"
   tmp=$(mktemp .env.import.XXXXXX)
   chmod 600 "$tmp"

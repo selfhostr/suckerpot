@@ -1468,14 +1468,12 @@ def test_sensorlink_must_run_and_stay_off_the_internet(libbox: Path) -> None:
     )
     assert dns.returncode == 1
     assert "FAIL  sensorlink: cannot resolve outside names" in dns.stdout
-    # A way out: a NOTE without the host firewall, a FAIL when it is in force.
+    # A way out is a FAIL, with or without the host firewall (a split node needs its link rules).
     out = {"SHIM_RELAYS": "sensorlink", "SHIM_RELAY_YES": "connect:1.1.1.1:443"}
-    loose = _isolation(libbox, SENSORS_HOST_ENV, SHIM_FW="1", **out)
-    assert loose.returncode == 0, loose.stdout
-    assert "NOTE  sensorlink: reaches the internet" in loose.stdout
-    strict = _isolation(libbox, SENSORS_HOST_ENV, SHIM_FW="0", **out)
-    assert strict.returncode == 1
-    assert "FAIL  sensorlink: no connection to the internet" in strict.stdout
+    for fw in ("0", "1"):
+        result = _isolation(libbox, SENSORS_HOST_ENV, SHIM_FW=fw, **out)
+        assert result.returncode == 1, result.stdout
+        assert "FAIL  sensorlink: no connection to the internet" in result.stdout
 
 
 def test_the_core_checks_that_no_sensor_runs_and_corelink_is_closed(libbox: Path) -> None:
@@ -1494,7 +1492,7 @@ def test_the_core_checks_that_no_sensor_runs_and_corelink_is_closed(libbox: Path
         SHIM_NO_SENSORS="1",
         SHIM_RELAYS="corelink",
         SHIM_RELAY_YES="connect:1.1.1.1:443",
-        SHIM_FW="0",
+        SHIM_FW="1",
     )
     assert leak.returncode == 1
     assert "FAIL  corelink: no connection to the internet" in leak.stdout
