@@ -5,7 +5,7 @@ import { useAuth } from "@/app/auth"
 import { CountryFlag } from "@/components/country-flag"
 import { FindingCard } from "@/components/finding-card"
 import { Button } from "@/components/ui/button"
-import { formatNumber } from "@/lib/format"
+import { formatNumber, formatRelative } from "@/lib/format"
 import {
   describeNetworkError,
   eligibilityText,
@@ -14,6 +14,7 @@ import {
   networkKeys,
   STANDING_TEXT,
   waitingText,
+  type NetworkHubInUse,
   type NetworkStatus,
 } from "@/lib/network"
 import { LeaveDialog } from "./leave-dialog"
@@ -35,6 +36,27 @@ function Field({
       <dt className="text-xs text-fg-muted">{label}</dt>
       <dd className="mt-1 text-sm text-fg">{children}</dd>
     </div>
+  )
+}
+
+/** Which of several listed hubs the node uses (M40): slot, host, epoch and the last switch. */
+function HubInUse({ hub }: { hub: NetworkHubInUse }) {
+  if (!hub.slot || !hub.host) {
+    return <span className="text-fg-muted">{t("network_node_hub_none")}</span>
+  }
+  return (
+    <>
+      <span className="font-medium">
+        {hub.slot === "primary" ? t("network_node_hub_primary") : t("network_node_hub_standby")}
+      </span>{" "}
+      <span className="font-mono text-xs">{hub.host}</span>
+      <span className="block text-xs text-fg-muted">
+        {t("network_node_hub_epoch", { epoch: hub.epoch })} ·{" "}
+        {hub.switched_at
+          ? t("network_node_hub_switched", { when: formatRelative(hub.switched_at) })
+          : t("network_node_hub_no_switch")}
+      </span>
+    </>
   )
 }
 
@@ -115,6 +137,11 @@ export function NodeCard({ status: s }: { status: NetworkStatus }) {
               "–"
             )}
           </Field>
+          {s.hub && s.hub.hubs > 1 ? (
+            <Field label={t("network_node_field_hub")}>
+              <HubInUse hub={s.hub} />
+            </Field>
+          ) : null}
           <Field label={t("network_node_field_last_batch")} className="sm:col-span-2 lg:col-span-3">
             {s.last_submit_day ? (
               <>

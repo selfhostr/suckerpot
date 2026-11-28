@@ -295,6 +295,10 @@ What this means for your node:
 - `NETWORK_HUB_URL` may list the hubs in order (`https://hub.example.org,https://hub-standby.example.org`), and `NETWORK_HUB_KEY` holds the public keys of both. Releases ship both (the standby's once it exists), so you set nothing. Your node checks every answer against those keys, whichever hub sends it.
 - Your node talks to the first hub that proves, with its key, that it is the active one. While the hub is down and the standby is not promoted yet, your node waits and retries, as before (`hub_unreachable`). It never sends a batch to a standby.
 - After a promotion your node moves within one cycle (about 15 minutes) and keeps everything: the standby has the same membership, name and history. It goes back to the first hub when that one is active again, after a waiting time that grows if the hub goes up and down.
+- Your node remembers the highest promotion epoch each hub key has shown it, in its database, so a restart does not make it forget a promotion: once it knows an epoch, it checks every listed hub before its first call after a restart (after a random wait of up to a minute, so many nodes restarting together do not all ask at once), and never talks to an old hub that came back without its fence. An epoch counts only when the hub's answer is signed by the very key it names. With one hub URL nothing changes and nothing is stored.
+- If the hubs only answer "slow down" (rate limited), your node asks again within about five minutes; after a real outage the wait grows up to 30 minutes.
+- When no hub is in use, `./scripts/status.sh` shows your node's fence (`Fence: epoch N`) and what each hub answered. If the hub operators announce that a hub was rebuilt from scratch with a lower epoch, your node refuses it until you clear the fence: `just hub-epochs-reset` (or `docker compose exec ingest python -m ingest.network.cli hub-epochs reset` then `docker compose restart ingest`; `--key KEY` clears one hub key only, `hub-epochs show` lists them). Do this only on the operators' word: the fence is what keeps your node away from a stale hub.
+- `./scripts/status.sh` (and `--json`, key `hub_in_use`) and the **Your node** card on the Network page show which hub your node uses: the primary or the standby, its host, its epoch, and when it last switched since ingest started. With one hub they show nothing more than before.
 - The feed lists work the same way: your node takes them from the first feed site that serves a valid, signed, not older copy.
 - A participant without a VPN needs the standby's host names in its `hubproxy` allow-list; an update adds them.
 
@@ -330,7 +334,7 @@ The pages are in the **Defend** space. The **Network** entry has two tabs: **Ove
   - a row of figures (active nodes this week, confirmed, reported, taken down, median time to takedown);
   - a weekly chart of confirmed, reported and taken-down targets;
   - a list of recently taken down targets, filtered in the URL by state, kind and "mine";
-  - the **Your node** card: fingerprint, pseudonym (you can edit it), country, date you joined, eligibility, standing, last batch, and **See exactly what was sent**, which shows the stored JSON of your last batch with a copy button;
+  - the **Your node** card: fingerprint, pseudonym (you can edit it), country, date you joined, eligibility, standing, the hub in use (only when your node knows several hubs), last batch, and **See exactly what was sent**, which shows the stored JSON of your last batch with a copy button;
   - the **Leave the network** button.
 
 ### Members

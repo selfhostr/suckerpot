@@ -216,6 +216,10 @@ backup-host: _need-project _has-db
 backups: _need-project _has-db
     . scripts/lib/engine.sh; dc exec -T backup ls -lh /backups
 
+# Forget the node's hub epoch fence (M40) and restart ingest: only after a hub was rebuilt on purpose with a lower epoch. just hub-epochs-reset [--key KEY]
+hub-epochs-reset *args: _need-project _has-db
+    . scripts/lib/engine.sh; dc exec -T ingest python -m ingest.network.cli hub-epochs reset "$@" && dc restart ingest
+
 # Restore a dump, replacing the whole database (asks for confirmation): just restore latest | FILE | volume:NAME
 restore file: _need-project _has-db
     bash scripts/restore-db.sh "$@"

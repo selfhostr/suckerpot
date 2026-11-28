@@ -334,6 +334,7 @@ const memberStatus = (): NetworkStatus => ({
   standing: "good",
   last_submit_day: dayAgo(1),
   next_submit_at: new Date(Date.now() + 9 * 3_600_000).toISOString(),
+  hub: { slot: "primary", host: "hub.example.org", hubs: 2, epoch: 1, switched_at: null },
 })
 
 let state: NetworkStatus | null = null

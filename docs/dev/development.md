@@ -39,6 +39,7 @@ All commands are `just` recipes. Run `just` with no arguments to list them.
 | `just config` | Run the port guard, then check that `docker-compose.yml` is valid |
 | `just psql` | Open a `psql` shell as the database owner, inside the database container. Maintenance only. |
 | `just split ...` | Split the node across two hosts (`role`, `link-init`, `export`, `import`, `traps-export`, `traps-import`, `show`): see [Split across two hosts](../deployment.md#split-across-two-hosts) |
+| `just hub-epochs-reset [--key KEY]` | Forget the node's hub epoch fence and restart ingest. Only after the hub operators rebuilt a hub on purpose with a lower epoch: see [When the hub is down](../network.md#when-the-hub-is-down) |
 
 ### Backup and restore
 

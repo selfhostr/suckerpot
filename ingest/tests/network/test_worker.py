@@ -20,6 +20,7 @@ from ingest.network.source import PayloadFact, SessionFact
 from ingest.network.worker import NetworkWorker
 
 from .helpers import (
+    HUB_URL,
     NOW,
     SELF_NAME,
     FakeGate,
@@ -701,3 +702,33 @@ async def test_a_name_the_hub_released_is_synced_again() -> None:
     rig.hub.calls.clear()
     await rig.cycle()
     assert ("PATCH", "/v1/node") in rig.hub.calls and store.m.synced_pseudonym == "night owl"
+
+
+async def test_the_hub_in_use_is_published_and_one_hub_keeps_no_fence() -> None:
+    """M40: the status row names the hub in use (host only); with one hub the epoch store is
+    never read or written."""
+
+    class Epochs:
+        def __init__(self) -> None:
+            self.used = 0
+
+        async def load(self) -> dict[str, int]:
+            self.used += 1
+            return {}
+
+        async def save(self, epochs: dict[str, int], pinned: tuple[str, ...]) -> None:
+            self.used += 1
+
+    store = _due()
+    rig = Rig(store)
+    epochs = Epochs()
+    rig.worker._epochs = epochs
+    await rig.cycle()
+    detail = (await rig.worker.status())["network"]
+    assert epochs.used == 0
+    assert detail["hub_in_use"] == 1 and detail["hubs"] == 1
+    router = detail["hub_router"]
+    assert router["slot"] == "primary" and router["index"] == 1
+    assert router["host"] == HUB_URL.split("//")[1].split("/")[0]
+    assert router["switched_at"] is None and router["switches"] == 0
+    assert "https://" not in repr(router)  # host names only, never a URL

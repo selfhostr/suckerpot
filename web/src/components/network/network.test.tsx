@@ -8,6 +8,7 @@ import type { NetworkMember, NetworkStatus } from "@/lib/network"
 import { JoinDialog } from "./join-dialog"
 import { LeaveDialog } from "./leave-dialog"
 import { MemberRow } from "./members-list"
+import { NodeCard } from "./node-card"
 import { NetworkStep } from "../setup/network-step"
 
 const auth = vi.hoisted(() => ({ value: { canWrite: true } }))
@@ -235,5 +236,70 @@ describe("MemberRow", () => {
     render(<MemberRow m={anonymous} />)
     expect(screen.getByText("Node a1b2c3d4")).toBeInTheDocument()
     expect(screen.getByText("Country not shown")).toBeInTheDocument()
+  })
+})
+
+describe("NodeCard hub in use (M40)", () => {
+  const MEMBER: NetworkStatus = {
+    ...OFF,
+    desired: "member",
+    state: "member",
+    fingerprint: "3f9a1c07",
+    standing: "good",
+  }
+
+  it("names the standby hub, its epoch and the last switch", () => {
+    stubFetch(MEMBER)
+    const switched = new Date(Date.now() - 3 * 3_600_000).toISOString()
+    wrap(
+      <NodeCard
+        status={{
+          ...MEMBER,
+          hub: {
+            slot: "standby",
+            host: "hub2.example.org",
+            hubs: 2,
+            epoch: 2,
+            switched_at: switched,
+          },
+        }}
+      />,
+    )
+    expect(screen.getByText("Hub in use")).toBeInTheDocument()
+    expect(screen.getByText("Standby hub")).toBeInTheDocument()
+    expect(screen.getByText("hub2.example.org")).toBeInTheDocument()
+    expect(screen.getByText(/epoch 2 · switched 3 h/)).toBeInTheDocument()
+  })
+
+  it("says when no listed hub is active, and stays quiet with one hub", () => {
+    stubFetch(MEMBER)
+    const none = { slot: null, host: null, hubs: 2, epoch: 1, switched_at: null }
+    const { unmount } = wrap(<NodeCard status={{ ...MEMBER, hub: none }} />)
+    expect(screen.getByText(/no listed hub proved it is active/)).toBeInTheDocument()
+    unmount()
+    const one = {
+      slot: "primary" as const,
+      host: "hub.example.org",
+      hubs: 1,
+      epoch: 0,
+      switched_at: null,
+    }
+    wrap(<NodeCard status={{ ...MEMBER, hub: one }} />)
+    expect(screen.queryByText("Hub in use")).not.toBeInTheDocument()
+    expect(screen.queryByText("hub.example.org")).not.toBeInTheDocument()
+  })
+
+  it("shows the primary with no switch yet", () => {
+    stubFetch(MEMBER)
+    const hub = {
+      slot: "primary" as const,
+      host: "hub.example.org",
+      hubs: 2,
+      epoch: 1,
+      switched_at: null,
+    }
+    wrap(<NodeCard status={{ ...MEMBER, hub }} />)
+    expect(screen.getByText("Primary hub")).toBeInTheDocument()
+    expect(screen.getByText(/epoch 1 · no switch since ingest started/)).toBeInTheDocument()
   })
 })

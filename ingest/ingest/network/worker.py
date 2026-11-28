@@ -45,7 +45,7 @@ from .builder import BatchBuilder, TermsSource, batch_counts
 from .client import HubClient, HubError, HubNoVerify, HubUnavailable
 from .config import NetworkSettings
 from .powproc import solve_low_priority
-from .router import shared_router
+from .router import EpochStore, shared_router
 from .store import Membership, Store
 from .verifier import Verifier, VerifyStore
 
@@ -107,6 +107,7 @@ class NetworkWorker(FeatureWorker):
         allow_documentation: bool = False,
         verify_store: VerifyStore | None = None,
         learn: Callable[[], Awaitable[object]] | None = None,
+        epochs: EpochStore | None = None,
     ) -> None:
         super().__init__(features, enabled=network.enabled)
         self.network = network
@@ -132,6 +133,7 @@ class NetworkWorker(FeatureWorker):
             else None
         )
         self._learn = learn
+        self._epochs = epochs  # M40: the hub epoch fence kept across restarts
         self._last_learn: datetime | None = None
         self._last_vreveal: datetime | None = None
         self._vreveal_retry_at: datetime | None = None
@@ -166,6 +168,7 @@ class NetworkWorker(FeatureWorker):
                 # M40: which listed hub the node uses (1 is the primary), and how many it knows.
                 "hub_in_use": self._hub_in_use(),
                 "hubs": len(self.network.hub_urls),
+                "hub_router": self._hub_router(),
             }
         }
 
@@ -174,6 +177,18 @@ class NetworkWorker(FeatureWorker):
             return None
         router = shared_router(self.network.hub_urls)
         return None if router.current is None else router.current + 1
+
+    def _hub_router(self) -> dict[str, Any] | None:
+        """The hub in use, for ``status`` and the dashboard: slot (primary or standby), host,
+        epoch and the last change of hub since ingest started (host names only, no URL)."""
+        if not self.network.hub_configured:
+            return None
+        snap = shared_router(self.network.hub_urls).snapshot()
+        at = snap.pop("switched_at")
+        snap["switched_at"] = (
+            None if not isinstance(at, int | float) else _iso(datetime.fromtimestamp(at, UTC))
+        )
+        return snap
 
     # -- loop -------------------------------------------------------------------------------
 
@@ -253,6 +268,8 @@ class NetworkWorker(FeatureWorker):
         if store is None or not self.network.hub_configured:
             self.state, self.reason = "off", "no_hub" if store is not None else None
             return
+        # Before any hub call: the fence of the last run (one read, a no-op with one hub).
+        await shared_router(self.network.hub_urls).restore(self._epochs, self.network.hub_keys)
         m = await store.membership()
         m = await self._self_heal(m)
         m = await self._auto_join(m)  # participant and full mode alike (M33)

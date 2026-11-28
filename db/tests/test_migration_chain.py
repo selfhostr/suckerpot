@@ -77,11 +77,11 @@ def revisions() -> dict[str, tuple[str | None, str]]:
     return out
 
 
-def test_the_chain_is_linear_up_to_0042() -> None:
+def test_the_chain_is_linear_up_to_0043() -> None:
     revs = revisions()
     assert len(revs) == len({d for d, _ in revs.values()})  # no two revisions share a parent
     heads = set(revs) - {d for d, _ in revs.values() if d}
-    assert heads == {"0042"}
+    assert heads == {"0043"}
     for n in range(11, 23):
         assert revs[f"{n:04d}"][0] == f"{n - 1:04d}"
     # 0023 and 0024 were never released; 0025 (M28) is chained on 0022.
@@ -119,6 +119,8 @@ def test_the_chain_is_linear_up_to_0042() -> None:
     assert revs["0041"][0] == "0040"
     # A desk that prefers its web form (a hint, mail keeps going) follows 0041.
     assert revs["0042"][0] == "0041"
+    # The node-side hub epoch fence, kept across restarts (M40 follow-up), follows 0042.
+    assert revs["0043"][0] == "0042"
 
 
 def test_every_new_revision_has_a_downgrade() -> None:
@@ -663,6 +665,18 @@ def test_trap_state_is_modelled_and_granted() -> None:
         assert "'trap_state'" in script
     src = (VERSIONS / "0037_trap_state.py").read_text()
     assert "CHECK (id = 1)" in src and "pg_column_size(first_seen) <= 262144" in src
+
+
+def test_the_hub_epoch_fence_is_modelled_and_ingest_only() -> None:
+    """M40 follow-up: ingest keeps the hub epochs; the API never reads them (it has the status)."""
+    assert "network_hub_epochs" in models.Base.metadata.tables
+    ingest = _grants(_GRANTS_INGEST)
+    assert ingest["network_hub_epochs"] == {"SELECT", "INSERT", "UPDATE", "DELETE"}
+    assert "network_hub_epochs" not in _grants(_GRANTS_API)
+    for script in (_GRANTS_INGEST, _GRANTS_API):
+        assert "'network_hub_epochs'" in script  # revoked from both first
+    src = (VERSIONS / "0043_network_hub_epochs.py").read_text()
+    assert "hub_key text PRIMARY KEY" in src and "epoch BETWEEN 0 AND 2147483647" in src
 
 
 REPORT_EFFECT_TABLES = (

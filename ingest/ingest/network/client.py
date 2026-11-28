@@ -145,9 +145,12 @@ class HubClient:
         signed: bool = True,
         identity: Identity | None = None,
         base: str | None = None,
+        signers: list[str] | None = None,
     ) -> Any:
         if base is not None:  # a probe of one given hub: never moves the router
-            return await self._exchange(base, method, target, payload, model, signed, identity)
+            return await self._exchange(
+                base, method, target, payload, model, signed, identity, signers
+            )
         try:
             chosen = await self.router.base(self._probe)
         except NoActiveHub:
@@ -169,10 +172,11 @@ class HubClient:
         """``GET /v1/info?role=1`` of one hub (M40). None unless the answer is signed by a pinned
         key, names a pinned ``hub_key`` and speaks ``spn/1``. A hub from before M40 answers
         without ``role``: active, epoch 0."""
+        signers: list[str] = []
         try:
             info: wire.InfoResponse = await self._call(
                 "GET", f"{API_PREFIX}/info?{INFO_ROLE_QUERY}", None, wire.InfoResponse,
-                signed=False, base=base,
+                signed=False, base=base, signers=signers,
             )  # fmt: skip
         except HubRateLimited:
             raise ProbeLimited("rate_limited") from None
@@ -184,7 +188,13 @@ class HubClient:
             self.settings.hub_keys, info.hub_key
         ):
             return None
-        return HubView(active=(info.role or "active") == "active", epoch=info.epoch or 0)
+        if info.hub_key not in signers:
+            # The answer must be signed by the key it names: an epoch is kept per key, and a
+            # (leaked) pinned key must never raise the fence of another key.
+            return None
+        return HubView(
+            active=(info.role or "active") == "active", epoch=info.epoch or 0, key=info.hub_key
+        )
 
     async def _exchange(
         self,
@@ -195,6 +205,7 @@ class HubClient:
         model: type[Any] | None,
         signed: bool,
         identity: Identity | None,
+        signers: list[str] | None = None,
     ) -> Any:
         who = identity or self.identity
         body = sign.pad_body(payload) if payload is not None else b""
@@ -237,6 +248,7 @@ class HubClient:
             status=status,
             body=raw,
             hub_signatures=_signatures(resp_headers),
+            signers=signers,
         )
         if status >= 400:
             raise _hub_error(status, raw, resp_headers)
@@ -257,6 +269,7 @@ class HubClient:
         status: int,
         body: bytes,
         hub_signatures: tuple[str | None, str | None],
+        signers: list[str] | None = None,
     ) -> None:
         """The ONE place that checks the hub's answer signature (raises ``hub_signature``).
 
@@ -270,6 +283,14 @@ class HubClient:
         else:
             binding = sign.RequestBinding.unsigned(method, target, nonce, request_body)
         sign.require_response_any(self.settings.hub_keys, hub_signatures, binding, status, body)
+        if signers is not None:  # which pinned keys signed (the probe binds the epoch to one)
+            signers.extend(
+                key
+                for key in self.settings.hub_keys
+                if any(
+                    sign.verify_response(key, sig, binding, status, body) for sig in hub_signatures
+                )
+            )
 
     # -- unsigned ---------------------------------------------------------------------------
 

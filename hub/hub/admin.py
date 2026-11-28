@@ -118,6 +118,11 @@ def _parser() -> argparse.ArgumentParser:
         metavar="DAYS",
         help="only nodes with no request for at least DAYS days",
     )
+    ndl.add_argument(
+        "--versions",
+        action="store_true",
+        help="count the listed nodes per SuckerPot version instead of listing them (M40)",
+    )
     ndx = nds.add_parser(
         "expire", help="delete members now, like a leave (the automatic expiry, at once)"
     )
@@ -619,6 +624,30 @@ def _member_line(m: dormant.MemberRow) -> str:
     )
 
 
+VERSIONS_HEADER = "version\tnodes\tactive\tdormant"
+
+
+def _version_key(version: str | None) -> tuple[int, tuple[int, ...], int, str]:
+    """Newest release first, a release before its candidates, no version (``-``) last."""
+    if version is None:
+        return (1, (), 0, "")
+    core, _, pre = version.partition("-")
+    parts = tuple(-int(p) for p in core.split(".") if p.isdigit())
+    return (0, parts, 0 if not pre else 1, pre)
+
+
+def _version_lines(rows: list[dormant.MemberRow]) -> list[str]:
+    """``node list --versions``: the listed nodes per version, with how many still count."""
+    counts: dict[str | None, list[int]] = {}
+    for m in rows:
+        entry = counts.setdefault(m.software, [0, 0])
+        entry[0 if m.counted else 1] += 1
+    return [
+        f"{_safe(v or '-')}\t{a + d}\t{a}\t{d}"
+        for v, (a, d) in sorted(counts.items(), key=lambda kv: _version_key(kv[0]))
+    ]
+
+
 async def _members(
     args: argparse.Namespace,
     session: AsyncSession,
@@ -641,9 +670,14 @@ async def _members(
         inactive_days=args.inactive if args.action == "list" else None,
     )
     if args.action == "list":
-        out(MEMBER_HEADER)
-        for m in rows:
-            out(_member_line(m))
+        if args.versions:
+            out(VERSIONS_HEADER)
+            for line in _version_lines(rows):
+                out(line)
+        else:
+            out(MEMBER_HEADER)
+            for m in rows:
+                out(_member_line(m))
         dormant_count = sum(1 for m in rows if not m.counted)
         out(f"{len(rows)} node(s), {dormant_count} dormant")
         return 0
