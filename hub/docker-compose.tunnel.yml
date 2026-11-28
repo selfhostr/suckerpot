@@ -9,7 +9,7 @@
 # - set: an existing authenticated HTTP proxy (a VPN gateway) is the only way out. The two
 #   services join the proxy's network (HUB_EGRESS_NETWORK) instead of hub-out, so no service keeps
 #   a direct route out, and report mail goes through the proxy too (a CONNECT tunnel, then TLS).
-# The network entry "hub-out${HUB_EGRESS_PROXY:+-proxy}" picks hub-out or hub-out-proxy. A proxy
+# The network entry "hub-out${HUB_EGRESS_PROXY:+-proxy}${HUB_EGRESS_NETWORK:+-net}" picks hub-out or hub-out-proxy. A proxy
 # set without HUB_EGRESS_NETWORK fails closed (the placeholder network does not exist).
 # Needs Docker Compose 2.24 or newer (!override, !reset).
 
@@ -35,7 +35,7 @@ services:
       start_period: 20s
 
   hub-worker:
-    networks: !override [hub-internal, "hub-out${HUB_EGRESS_PROXY:+-proxy}"]
+    networks: !override [hub-internal, "hub-out${HUB_EGRESS_PROXY:+-proxy}${HUB_EGRESS_NETWORK:+-net}"]
     environment:
       HTTPS_PROXY: ${HUB_EGRESS_PROXY:-}
       HTTP_PROXY: ${HUB_EGRESS_PROXY:-}
@@ -43,7 +43,7 @@ services:
 
   # `hub-admin ranges refresh` fetches the CDN and Tor lists.
   hub-admin:
-    networks: !override [hub-internal, "hub-out${HUB_EGRESS_PROXY:+-proxy}"]
+    networks: !override [hub-internal, "hub-out${HUB_EGRESS_PROXY:+-proxy}${HUB_EGRESS_NETWORK:+-net}"]
     environment:
       HTTPS_PROXY: ${HUB_EGRESS_PROXY:-}
       HTTP_PROXY: ${HUB_EGRESS_PROXY:-}
@@ -57,7 +57,7 @@ networks:
       config:
         - subnet: ${HUB_PUBLIC_SUBNET:-198.18.77.0/24}
   # The existing network of the proxy (it must already exist), used only when HUB_EGRESS_PROXY is
-  # set. The proxy is then the only route out. Unused (and never looked up) otherwise.
-  hub-out-proxy:
+  # set with HUB_EGRESS_PROXY. The proxy is then the only route out. Never looked up otherwise.
+  hub-out-proxy-net:
     external: true
     name: ${HUB_EGRESS_NETWORK:-hub-egress-network-not-set}

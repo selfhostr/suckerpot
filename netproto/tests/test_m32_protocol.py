@@ -457,7 +457,10 @@ def test_software_version() -> None:
     assert enums.software_version("v0.16.0") == "0.16.0"
     assert enums.software_version("0.16.0-rc.1") == "0.16.0-rc.1"
     assert enums.software_version(" 0.16.0 ") == "0.16.0"
-    for bad in (None, "", "dev", "0.16", "0.16.0;x", "0.16.0-" + "a" * 30, "abc1234", "0.16.0/x"):
+    for bad in (
+        None, "", "dev", "0.16", "0.16.0;x", "0.16.0-" + "a" * 30, "abc1234", "0.16.0/x",
+        "\u0660.16.0", "0.\u0661\u0666.0",  # Arabic-Indic digits: not ASCII
+    ):  # fmt: skip
         assert enums.software_version(bad) is None
 
 

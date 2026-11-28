@@ -10,7 +10,7 @@
 # - Moves the two repository settings of the Theroxat -> selfhostr move (image prefix and update
 #   check repository) when they hold exactly the old default value; any other value is yours and stays.
 # - Removes the variables of the LLM explainer (LLM_*, ANTHROPIC_API_KEY), which was removed in v0.11.0.
-# - Adds the hosts of a release's standby hub to HUBPROXY_ALLOW of a direct participant (M40).
+# - Rebuilds HUBPROXY_ALLOW of a direct participant from the hub URLs, standby included (M40).
 # - Never changes any other line that already exists.
 # - Prints the NAMES it added, empty secrets it left alone, and optional variables that
 #   .env.example has and .env does not. Never prints a value.
@@ -107,22 +107,17 @@ if [ "$(env_get UPDATE_CHECK_REPO)" = "Theroxat/suckerpot" ]; then
 fi
 
 # M40: a release may ship a standby hub. A participant without a VPN reaches only the hosts of
-# HUBPROXY_ALLOW, written at install time: add the hosts the release names now (the standby hub,
-# and its feed site when the list already holds a feed host). Only additions: a host is never
-# removed or replaced here, and an install with its own hub URLs is left alone.
+# HUBPROXY_ALLOW, written at install time: rebuild it the way the installer does, from the hub and
+# feed URLs (.env first, else the shipped defaults, standby included), with the feed hosts only
+# when this install fetches the feed. A standby host that changed replaces the old one.
 allow=$(env_get HUBPROXY_ALLOW)
 if [ "$(env_get EGRESS_MODE)" = direct ] && [ -n "$allow" ]; then
   feeds=0
-  case "$allow" in *,*) feeds=1 ;; esac
+  [ "$(env_get NETWORK_FEED_ENABLED false)" != true ] || feeds=1
   wanted=$(hubproxy_allow "$feeds" 2> /dev/null || true)
-  merged=$allow
-  IFS=, read -r -a _entries <<< "$wanted"
-  for entry in "${_entries[@]}"; do
-    case ",$merged," in *",$entry,"*) ;; *) merged="$merged,$entry" ;; esac
-  done
-  if [ -n "$wanted" ] && [ "$merged" != "$allow" ]; then
-    env_set_line .env HUBPROXY_ALLOW "$merged"
-    echo "env-migrate: HUBPROXY_ALLOW now also allows the standby hub of this release"
+  if [ -n "$wanted" ] && [ "$wanted" != "$allow" ]; then
+    env_set_line .env HUBPROXY_ALLOW "$wanted"
+    echo "env-migrate: HUBPROXY_ALLOW now allows the hub hosts of this release"
   fi
 fi
 

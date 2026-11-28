@@ -67,7 +67,9 @@ def is_valid_tag(tag: str) -> bool:
     return tag in TAGS_V1 or CVE_TAG.fullmatch(tag) is not None
 
 
-_VERSION = re.compile(r"^v?(\d{1,4}\.\d{1,4}\.\d{1,4}(?:-[0-9A-Za-z][0-9A-Za-z.]{0,23})?)$")
+_VERSION = re.compile(
+    r"^v?(\d{1,4}\.\d{1,4}\.\d{1,4}(?:-[0-9A-Za-z][0-9A-Za-z.]{0,23})?)$", re.ASCII
+)
 
 
 def software_version(value: str | None) -> str | None:

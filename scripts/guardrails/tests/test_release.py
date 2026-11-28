@@ -183,3 +183,16 @@ def test_verify_release_pins_the_same_cosign_and_identity_as_the_images() -> Non
     assert "verify-blob" in release and "--bundle" in release
     assert "release\\\\.yml@refs/tags/" in release
     assert "https://token.actions.githubusercontent.com" in release
+
+
+def test_the_release_validates_the_defaults_with_the_node_parser() -> None:
+    """M40: a half-set or malformed standby cannot ship (defaults.from_text refuses it)."""
+    steps = _load()["jobs"]["prepare"]["steps"]
+    names = [s.get("name", "") for s in steps]
+    check = steps[names.index("Validate the network defaults with the parser nodes use")]
+    assert names.index("Validate the network defaults with the parser nodes use") > next(
+        i for i, n in enumerate(names) if "placeholder" in n
+    )
+    run = check["run"]
+    assert "defaults.from_text(" in run and "config/network-defaults.env" in run
+    assert ":ro" in run and "--frozen" in run

@@ -46,6 +46,7 @@ from .db import make_engine, make_sessionmaker, utcnow
 from .external import Corroborator
 from .feeds import external as feed_ranges
 from .feeds import job as feed_job
+from .feeds import publish as feed_publish
 from .never import load_never
 from .never_seed import ensure_seed
 from .reports import select as report_select
@@ -111,8 +112,14 @@ async def run_cycle(ctx: WorkerContext) -> CycleReport:
     today = now.date()
     out = CycleReport()
     if await is_standby(ctx):
-        # A standby writes nothing and sends nothing; the active hub does the work (M40).
+        # A standby writes nothing and sends nothing; the active hub does the work (M40). A fenced
+        # old primary also stops serving its feed index, so nobody keeps reading a frozen copy.
         out.standby = True
+        try:
+            if await asyncio.to_thread(feed_publish.withdraw_index, Path(s.feed_dir)):
+                log.warning("standby hub: the feed index was taken off the feed site")
+        except OSError as exc:
+            log.error("standby hub: could not withdraw the feed index: %s", type(exc).__name__)
         return out
 
     async def step(name: str, fn: Callable[[AsyncSession], Awaitable[object]]) -> None:

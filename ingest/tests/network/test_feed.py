@@ -554,7 +554,24 @@ async def test_the_primary_site_is_used_while_it_verifies() -> None:
     _primary, standby, store, w = two_sites()
     await w.run_once()
     assert w.state == "ok" and store.st and store.st.key_id == PUBLIC.key_id_hex
-    assert standby.requests == []
+    # Every site's index is read; on equal serials the lists come from the primary.
+    assert {r.url.path.rsplit("/", 1)[-1] for r in standby.requests} == {
+        "index.json",
+        "index.json.minisig",
+    }
+
+
+async def test_a_frozen_primary_never_hides_a_newer_generation() -> None:
+    """M40: the old primary is reachable but frozen (fenced, or its worker stopped); the
+    promoted standby publishes newer serials. The node follows the newer one."""
+    primary, standby, store, w = two_sites()
+    primary.publish(5)
+    await w.run_once()
+    standby.publish(6)
+    await w.run_once()
+    assert store.st and store.st.serial == 6 and store.st.key_id == STANDBY_SECRET.public.key_id_hex
+    await w.run_once()  # the primary still serves 5: refused as a rollback, 6 stays
+    assert store.st.serial == 6 and w.state == "ok"
 
 
 async def test_the_standby_site_takes_over_and_the_primary_comes_back() -> None:

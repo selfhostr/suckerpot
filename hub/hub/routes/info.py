@@ -22,7 +22,9 @@ router = APIRouter()
 async def info(request: Request) -> Response:
     ctx = get_ctx(request)
     bind_unsigned(request)
-    wait = ctx.address_limiter.check_unsigned(request)
+    probe = request.url.query == INFO_ROLE_QUERY
+    limiter = ctx.address_limiter
+    wait = limiter.check_role_probe(request) if probe else limiter.check_unsigned(request)
     if wait:
         raise ProtoError("rate_limited", str(wait))
     difficulty = current_difficulty(ctx, request)
@@ -45,7 +47,7 @@ async def info(request: Request) -> Response:
         today=ctx.today().isoformat(),
     )
     payload = body.model_dump(mode="json", exclude={"role", "epoch"})
-    if request.url.query == INFO_ROLE_QUERY:
+    if probe:
         async with ctx.sessionmaker() as session:
             state = await ctx.role_state(session)
         payload.update(role=state.role, epoch=state.epoch)

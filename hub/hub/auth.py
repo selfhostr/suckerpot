@@ -6,9 +6,9 @@ to the request nonce.
 
 M40: on a standby hub (a read-only replica, or fenced) a signed request is authenticated without
 any write (no nonce stored, no day counters, no ``last_active_day``) and then answered with a
-signed ``hub_standby``, unless the route only reads (``allow_standby``). Right after a promotion
-a request signed before ``promoted_at`` is refused (``stale_timestamp``): asynchronous replication
-may have lost the old primary's last nonces.
+signed ``hub_standby``, unless the route only reads (``allow_standby``). For ``MAX_SKEW_S`` after
+a promotion every signed request is refused (``stale_timestamp``): asynchronous replication may
+have lost the old primary's last nonces, and a request timestamp cannot prove it came later.
 """
 
 from __future__ import annotations
@@ -118,8 +118,12 @@ async def authenticate(
         body = await read_body(request, limit)  # 1. size
         parsed = _headers(request)  # 2. headers
         sign.check_timestamp(parsed.timestamp, ctx.now().timestamp())  # 3. timestamp
-        if role.promoted_at is not None and parsed.timestamp < role.promoted_at.timestamp():
-            raise ProtoError("stale_timestamp")  # signed before the promotion (M40)
+        if role.promoted_at is not None and (
+            parsed.timestamp < role.promoted_at.timestamp() + sign.MAX_SKEW_S
+        ):
+            # M40: possibly signed before the promotion, by a node whose clock may run up to
+            # MAX_SKEW_S ahead. Its nonce may be one the replica never received: refuse it.
+            raise ProtoError("stale_timestamp")
         node = (
             await session.execute(select(Node).where(Node.pubkey == parsed.public))
         ).scalar_one_or_none()  # 4. key known

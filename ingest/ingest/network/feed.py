@@ -15,9 +15,10 @@ One cycle:
    anywhere keeps the last good data and only records an ``error_code``;
 5. ``seen_here`` from local data only (sessions, indicators, fetch targets, sample links).
 
-M40: with a primary and a standby feed site, steps 2 and 3 run against each site in order until
-one verifies; the index may be signed by any pinned feed key, and the serial never goes back
-across the pinned key set (the serial continues from one hub to the other).
+M40: with a primary and a standby feed site, step 2 runs against every site and the verified
+index with the highest serial wins (a frozen copy on a reachable old primary never hides a newer
+one); the index may be signed by any pinned feed key, and the serial never goes back across the
+pinned key set (the serial continues from one hub to the other).
 
 Nothing from the feed is logged, executed or contacted.
 """
@@ -48,6 +49,7 @@ from . import demo
 from .feed_client import (
     FeedClient,
     FeedHttpError,
+    FeedResponse,
     FeedSettings,
     FeedTooLarge,
     FeedUnavailable,
@@ -369,20 +371,34 @@ class FeedWorker(FeatureWorker):
     async def _cycle(self, store: FeedStore, now: datetime) -> None:
         keys = [minisign.parse_public_key(k) for k in self.feed.keys]
         old = await store.state()
+        sites = self.feed.sites()
+        if len(sites) == 1:
+            client = FeedClient(sites[0], gate=self._gate, client=self._client)
+            await self._single(store, client, keys, old, now)
+            return
+        # M40: several sites. Read and verify every site's index, then take the highest serial
+        # (the first listed on a tie). A reachable but frozen site (an old primary) never hides a
+        # newer generation on the other one, and a rollback is refused on every site.
+        best: tuple[int, FeedClient, FeedResponse, fm.IndexFile, minisign.PublicKey] | None = None
         first: Exception | None = None
-        for site in self.feed.sites():
+        for site in sites:
             client = FeedClient(site, gate=self._gate, client=self._client)
             try:
-                await self._site(store, client, keys, old, now)
-                return
+                resp, index, public = await self._index(client, keys, old, now, etag=None)
             except EgressClosed:
                 raise  # the same gate for every site
             except (FeedFailure, FeedHttpError, FeedTooLarge, FeedUnavailable, FeedError) as exc:
                 first = first or exc  # the primary's reason is the one shown
-        if first is not None:
+                continue
+            if best is None or index.serial > best[0]:
+                best = (index.serial, client, resp, index, public)
+        if best is None:
+            assert first is not None  # noqa: S101
             raise first
+        _, client, resp, index, public = best
+        await self._apply(store, client, resp, index, public, old, now)
 
-    async def _site(
+    async def _single(
         self,
         store: FeedStore,
         client: FeedClient,
@@ -390,18 +406,32 @@ class FeedWorker(FeatureWorker):
         old: FeedState | None,
         now: datetime,
     ) -> None:
-        wanted = list(self.feed.lists)
+        """One site: a conditional GET of the index first."""
         have = old.files if old else {}
-        complete = old is not None and all(f"{lid}.json" in have for lid in wanted)
+        complete = old is not None and all(f"{lid}.json" in have for lid in self.feed.lists)
         etag = (have.get(INDEX) or {}).get("etag") if complete and old else None
+        got = await self._index(client, keys, old, now, etag=etag)
+        if got is None:
+            await store.touch_ok(now)
+            return
+        resp, index, public = got
+        await self._apply(store, client, resp, index, public, old, now)
 
+    async def _index(
+        self,
+        client: FeedClient,
+        keys: list[minisign.PublicKey],
+        old: FeedState | None,
+        now: datetime,
+        *,
+        etag: str | None,
+    ) -> Any:
+        """The verified index of one site, or None on a 304 for a still valid stored copy."""
         resp = await client.get(INDEX, max_bytes=fm.MAX_INDEX_BYTES, etag=etag)
         if resp.status == 304 and old is not None:
             if old.valid_until is None or old.valid_until <= now:
                 raise FeedFailure("feed_expired")
-            await store.touch_ok(now)
-            return
-
+            return None
         sig = await client.get_text(f"{INDEX}.minisig")
         # The serial space belongs to the pinned key set: a new key set (another network) starts
         # afresh; within the set (a primary and a standby hub, M40) the serial never goes back,
@@ -409,7 +439,20 @@ class FeedWorker(FeatureWorker):
         same_set = old is not None and old.key_id in {k.key_id_hex for k in keys}
         last = old.serial if old and same_set else None
         index, public = _verify_index_any(resp.body, sig, keys, now=now, last_serial=last)
+        return resp, index, public
 
+    async def _apply(
+        self,
+        store: FeedStore,
+        client: FeedClient,
+        resp: FeedResponse,
+        index: fm.IndexFile,
+        public: minisign.PublicKey,
+        old: FeedState | None,
+        now: datetime,
+    ) -> None:
+        wanted = list(self.feed.lists)
+        have = old.files if old else {}
         new_files: dict[str, dict[str, Any]] = {
             INDEX: {"sha256": hashlib.sha256(resp.body).hexdigest(), "etag": resp.etag}
         }

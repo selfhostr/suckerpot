@@ -12,17 +12,21 @@ from typing import Any
 
 import httpx
 import pytest
-from suckerpot_netproto import sign
+from suckerpot_netproto import ProtoError, sign
 
 from ingest.network import identity as ident
 from ingest.network.client import HubClient, HubError, HubUnavailable
 from ingest.network.config import NetworkSettings
 from ingest.network.router import (
     FLAP_WINDOW_S,
+    LIMITED,
     RETURN_FIRST_S,
+    SCAN_EVERY_S,
+    SCAN_FIRST_S,
     HubRouter,
     HubView,
     NoActiveHub,
+    ProbeLimited,
 )
 
 from .helpers import FakeGate
@@ -177,14 +181,18 @@ async def test_a_single_hub_never_probes() -> None:
     assert net.hubs["hub.example.org"].calls == ["GET /v1/node"]
 
 
-async def test_the_active_primary_is_chosen_and_the_standby_is_only_probed() -> None:
+async def test_a_node_starts_on_the_primary_without_probing_then_scans_rarely() -> None:
     net, clock = Net(), Clock()
     client = make(net, clock)
     await client.node()
-    assert net.hubs["hub.example.org"].calls == ["GET /v1/info?role=1", "GET /v1/node"]
+    assert net.hubs["hub.example.org"].calls == ["GET /v1/node"]
+    assert net.hubs["hub2.example.org"].calls == []
+    clock.t += SCAN_FIRST_S + 1  # the first epoch scan
+    await client.node()
+    assert net.hubs["hub.example.org"].calls[-2:] == ["GET /v1/info?role=1", "GET /v1/node"]
     assert net.hubs["hub2.example.org"].calls == ["GET /v1/info?role=1"]
-    await client.node()  # no new probe while the primary works
-    assert net.hubs["hub.example.org"].calls[-1] == "GET /v1/node"
+    clock.t += SCAN_EVERY_S / 2  # no new probe while the primary works
+    await client.node()
     assert len(net.hubs["hub2.example.org"].calls) == 1
 
 
@@ -193,8 +201,10 @@ async def test_no_active_hub_writes_nowhere_and_backs_off() -> None:
     net.hubs["hub.example.org"].up = False  # primary down, standby not promoted yet
     client = make(net, clock)
     with pytest.raises(HubUnavailable):
-        await client.node()
-    assert not any("node" in c for c in net.hubs["hub2.example.org"].calls)
+        await client.node()  # the optimistic first call fails
+    with pytest.raises(HubUnavailable):
+        await client.node()  # both probed: no active hub
+    assert net.hubs["hub2.example.org"].calls == ["GET /v1/info?role=1"]
     probes = len(net.hubs["hub2.example.org"].calls)
     with pytest.raises(HubUnavailable):  # within the backoff: no probe at all
         await client.node()
@@ -246,10 +256,15 @@ async def test_an_unfenced_old_primary_with_a_lower_epoch_is_never_chosen() -> N
         clock.t += 3 * 3600
         await client.node()
         assert client.router.index == 1
-    # Even after a restart of the node (a fresh router), both answer: the higher epoch wins.
+    # After a restart of the node (a fresh router) it starts on the primary, and the first epoch
+    # scan moves it to the higher epoch (the operator fence closes even this window).
     fresh = make(net, clock)
     await fresh.node()
+    assert fresh.router.index == 0
+    clock.t += SCAN_FIRST_S + 1
+    await fresh.node()
     assert fresh.router.index == 1
+    assert net.hubs["hub2.example.org"].calls[-1] == "GET /v1/node"
 
 
 async def test_an_answer_signed_by_an_unpinned_key_rules_the_hub_out() -> None:
@@ -257,6 +272,8 @@ async def test_an_answer_signed_by_an_unpinned_key_rules_the_hub_out() -> None:
     net.hubs["hub.example.org"].key_override = bytes(32)
     net.hubs["hub2.example.org"].role = "active"
     client = make(net, clock)
+    with pytest.raises(ProtoError):
+        await client.node()  # refused unread (hub_signature)
     await client.node()
     assert client.router.index == 1
 
@@ -340,11 +357,62 @@ async def test_a_probe_that_raises_only_rules_that_hub_out() -> None:
             raise RuntimeError("boom")
         return HubView(True, 1)
 
+    router.mark_failed(PRIMARY)
     assert await router.base(probe) == STANDBY
 
     async def none(url: str) -> HubView | None:
         return None
 
     router2 = HubRouter((PRIMARY, STANDBY), clock=Clock())
+    router2.mark_failed(PRIMARY)
     with pytest.raises(NoActiveHub):
         await router2.base(none)
+
+
+async def test_a_tie_never_moves_a_node_off_its_hub() -> None:
+    """Two hubs claim active at the same epoch (an unfinished promotion elsewhere, or a mistake):
+    the node stays where it is, whether it returns, scans or chooses again."""
+    clock = Clock()
+    router = HubRouter((PRIMARY, STANDBY), clock=clock)
+    probes = Probes(hub=None, hub2=HubView(True, 2))
+    router.mark_failed(PRIMARY)
+    assert await router.base(probes) == STANDBY
+    probes.views.update(hub=HubView(True, 2))  # the old primary, unfenced, same epoch
+    for _ in range(5):
+        clock.t += 3 * 3600
+        assert await router.base(probes) == STANDBY
+    router.mark_failed(STANDBY)  # a hiccup: both still claim epoch 2
+    assert await router.base(probes) == STANDBY
+
+
+async def test_a_rate_limited_probe_keeps_the_hub() -> None:
+    clock = Clock()
+    router = HubRouter((PRIMARY, STANDBY), clock=clock)
+
+    async def limited(url: str) -> HubView | None:
+        if url == PRIMARY:
+            raise ProbeLimited("rate_limited")
+        return HubView(False, 1)
+
+    router.mark_failed(PRIMARY)
+    assert await router.base(limited) == PRIMARY  # no 30 minute "no active hub" backoff
+    clock.t += SCAN_FIRST_S + 1
+    assert await router.base(limited) == PRIMARY
+    assert LIMITED.limited and router.max_epoch == 1
+
+
+async def test_a_signed_rate_limited_probe_is_a_limited_probe() -> None:
+    """The hub signs a 429 of /v1/info when the probe carried a nonce: still no statement."""
+    net, clock = Net(), Clock()
+    client = make(net, clock)
+    real = net.handle
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "hub.example.org" and "role=1" in str(request.url):
+            return net._reply(request, "hub.example.org", 429, {"error": "rate_limited"})
+        return real(request)
+
+    client._client = httpx.AsyncClient(transport=httpx.MockTransport(handle))
+    client.router.mark_failed(PRIMARY)  # pretend the primary just failed once
+    await client.node()
+    assert client.router.index == 0

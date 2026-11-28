@@ -41,7 +41,7 @@ The hub's address becomes public the first time a node joins. Treat the host as 
 
 `hub-edge` and `hub-internal` are internal networks. Only Caddy has a port on the host, and only the worker reaches the outside.
 
-Three database roles keep the parts apart. `hub_api` can write nodes, nonces, challenges and observations. `hub_worker` can do everything except change the schema. The migration owner is used only by `hub-migrate`.
+Three database roles keep the parts apart. `hub_api` can write nodes, nonces, challenges and observations. `hub_worker` can do everything except change the schema. The migration owner is used only by `hub-migrate`, and by `hub-admin promote` and `hub-admin epoch bump` (M40).
 
 ## First deployment
 
@@ -118,14 +118,14 @@ Set these in `.env` (see the end of `.env.example`). The overlay needs Docker Co
 | `HUB_TRUSTED_PROXY` | Required. The peer address allowed to name the client (see below) |
 | `HUB_PUBLIC_SUBNET` | Subnet of the `hub-public` network, `198.18.77.0/24` by default. Change it if it collides with yours |
 | `HUB_EGRESS_PROXY` | Optional. The proxy URL, for example `http://user:change-me@vpn:8888`. Unset: the worker and the admin CLI use the base file's direct route out (`hub-out`) |
-| `HUB_EGRESS_NETWORK` | With `HUB_EGRESS_PROXY` only. Name of the existing Docker network the proxy is on. It must already exist and be created with `internal: true`, with the proxy as its only uplink. A proxy set without this network fails closed: compose refuses to start |
+| `HUB_EGRESS_NETWORK` | With `HUB_EGRESS_PROXY` only. Name of the existing Docker network the proxy is on. It must already exist and be created with `internal: true`, with the proxy as its only uplink. Set both or neither: one without the other fails closed (compose refuses to start) |
 
 What the overlay changes:
 
 - **Caddy** loads `Caddyfile.tunnel` instead of `Caddyfile`. It serves plain HTTP on 8080 for both names, needs no capability and no sysctl, and is the only service with a published port. A test keeps `Caddyfile.tunnel` identical to `Caddyfile` apart from the site addresses, the trust settings and the forwarding header.
 - **Client addresses.** Caddy trusts the `Cf-Connecting-Ip` header only from `HUB_TRUSTED_PROXY`, and rewrites `X-Forwarded-For` with that address for `hub-api`. The rate limits then work per client and not per tunnel. The main `Caddyfile` has no such trust. When the connector runs on another machine, Docker's iptables rules keep its real source address, so set `HUB_TRUSTED_PROXY` to the connector's address. Only when the connector runs on the hub host itself (or a connection arrives through Docker's userland proxy) does Caddy see the gateway of the `hub-public` bridge instead: then use the first address of `HUB_PUBLIC_SUBNET` (`198.18.77.1` by default). The value accepts several space-separated addresses or ranges. To check which peer Caddy sees, send one request through the tunnel and run `docker compose exec caddy netstat -tn | grep :8080`: the foreign address of the connection is the peer. This only reads the live socket table; nothing is logged. Either way, anyone who can reach the host port can name any client address, so firewall that port to the tunnel connector only, and keep `HUB_BIND` private.
 - **Outbound traffic without a proxy.** With `HUB_EGRESS_PROXY` unset, `hub-worker` and `hub-admin` keep the base file's `hub-out` network and reach RDAP, the report mailbox, the corroboration sources, the range lists and abuse.ch directly from the host's address. Use this only on a machine of its own (a VM with its own public address); **never on a host that also runs a node**, whose address must never send anything (see [Where to run the hub](#where-to-run-the-hub)).
-- **Outbound traffic with a proxy.** `hub-worker` and `hub-admin` join the proxy's network instead of `hub-out` and get `HTTPS_PROXY` and `HTTP_PROXY`, so no service has a direct route out. RDAP, the corroboration sources, the range lists and the abuse.ch submissions all go through the proxy. The overlay picks the network with the entry `hub-out${HUB_EGRESS_PROXY:+-proxy}`.
+- **Outbound traffic with a proxy.** `hub-worker` and `hub-admin` join the proxy's network instead of `hub-out` and get `HTTPS_PROXY` and `HTTP_PROXY`, so no service has a direct route out. RDAP, the corroboration sources, the range lists and the abuse.ch submissions all go through the proxy. The overlay picks the network with the entry `hub-out${HUB_EGRESS_PROXY:+-proxy}${HUB_EGRESS_NETWORK:+-net}`: neither variable gives `hub-out`, both give the proxy network, and one without the other names a network that does not exist, so compose refuses to start (a half-set pair never falls back to direct egress).
 - **The egress network must have no other route.** Create it with `internal: true` and put only the proxy on it as the uplink. The worker checks this at start: when a proxy variable is set and the container has a default route, it logs the code `egress_default_route` and refuses to start.
 
 In the Cloudflare dashboard, add two public hostnames to the tunnel, one for `HUB_DOMAIN` and one for `HUB_FEEDS_DOMAIN`. Both point at `http://<host>:<HUB_HTTP_PORT>`, where `<host>` is `HUB_BIND`.
@@ -629,8 +629,9 @@ docker compose run --rm hub-admin <command>
 | `node list [--inactive DAYS]` | Lists the members, oldest contact first: fingerprint, pseudonym, day joined, day of the last request, day of the last batch, the SuckerPot version sent with the last batch (`-` for older nodes and source builds), `active` or `dormant` (plus the standing when it is not `active`) and the day it expires. `--inactive DAYS` keeps the nodes with no request for at least DAYS days |
 | `node expire <fingerprint>... [--yes]` | Expires members at once, the same deletion as the automatic expiry and as a leave. It shows them and asks you to type `expire N`; `--yes` skips the question (needed without a terminal). Audited with the count only |
 | `stats` | Prints the figures |
-| `status` | The role (`active` or `standby`, and why: `primary`, `replica` or `fenced`), the promotion epoch, the replication state (on a standby: receiver, received and replayed WAL, lag; on a primary: connected standbys and replication slots) and the number of nodes per SuckerPot version |
-| `promote [--yes] [--wait SECONDS]` | Turns a standby into the active hub: `pg_promote`, then the epoch goes up by one. Asks you to type `promote`. Refuses on a hub that is not a replica, and while `HUB_ROLE=standby` is set. See [Failover](#failover-the-primary-is-gone) |
+| `status` | The role (`active` or `standby`, and why: `primary`, `replica`, `fenced` or `unfinished promotion`), the promotion epoch, the replication state (on a standby: receiver, received and replayed WAL, lag; on a primary: connected standbys and replication slots) and the number of nodes per SuckerPot version |
+| `promote [--yes] [--wait SECONDS]` | Turns a standby into the active hub: `pg_promote`, then the epoch goes up by one, stamped with the new timeline. Asks you to type `promote`. Runs again to finish an unfinished promotion. Refuses on an active hub and while `HUB_ROLE=standby` is set. Runs as the database owner. See [Failover](#failover-the-primary-is-gone) |
+| `epoch bump [--yes]` | Raises the epoch of the writable, unfenced hub (asks you to type `bump`). After a restore from a dump, see [Restoring](#restoring) |
 
 There is no web admin and no status page: `status` and `node list` are the fleet view. The CLI keeps the attack surface small. On a standby, the commands that change something answer `this hub is a standby (its database is a read-only replica): run it on the active hub`. Every change above writes a `hub_audit` row with the action and counts only: no link, no fingerprint, no node id.
 
@@ -694,7 +695,8 @@ The repository has no restore script for the hub yet. A restore is manual:
 1. Stop the services that write: `docker compose stop hub-api hub-worker`.
 2. Restore the dump into `hub-db`, with `pg_restore --clean --if-exists` into the `hub` database, as the database owner.
 3. Run `docker compose run --rm hub-migrate` to check the schema and the role passwords.
-4. Start the stopped services again.
+4. Run `docker compose run --rm hub-admin epoch bump`. The restored epoch row names the timeline of the database it was dumped from, so until then the hub reports itself as a standby (`status` says `unfinished promotion`). The bump also makes nodes prefer this hub over any older copy that might still answer.
+5. Start the stopped services again.
 
 Be aware of two things. First, a dump older than a node's leave brings that node back into the database. Its key can no longer sign anything, because the node wiped its key, and the node is removed after 30 days of silence. Second, a restore loses everything written after the dump was taken.
 
@@ -732,9 +734,13 @@ The network can have a second hub that takes over when the primary is gone: a **
 | SMTP, report wording, abuse.ch key, lookup keys | Its own `.env` and files | Its own `.env` and files: after a failover, reports go out from the standby operator's mailbox |
 | Database role passwords | `HUB_DB_PASSWORD`, `HUB_API_DB_PASSWORD`, `HUB_WORKER_DB_PASSWORD` | **The same three values** (roles live in the replicated catalogue) |
 
-The **epoch** counts promotions. `hub-admin promote` raises it by one. A node never goes back to an active hub with a lower epoch than one it has seen, so an old primary that comes back after a failover, without its fence, is ignored by nodes that already moved.
+The **epoch** counts promotions. `hub-admin promote` raises it by one. A node never goes back to an active hub with a lower epoch than one it has seen, and a tie never moves it, so an old primary that comes back after a failover, without its fence, is ignored by nodes that already moved.
 
-What does not replicate, and how it is handled: the feed files, `network.json` and the relayed trap bundles live on each host's `feeds` volume; the new active hub writes them again in its first cycles (`feeds rebuild` forces the feeds). Rate limits are in memory and start empty. Right after a promotion the API refuses requests signed before the promotion (`stale_timestamp`): replication may have lost the old primary's last nonces, and nodes simply sign a new request.
+The epoch row also records the PostgreSQL **timeline** it was written on. A promotion moves the database to a new timeline at once; until `promote` has written the new epoch with that timeline (if `pg_promote` took longer than `--wait`, or the command was interrupted), the hub keeps reporting `standby` and `status` says `unfinished promotion`. Run `promote` again: it finishes the bump. So an active hub never shows the epoch of the primary it was copied from.
+
+What does not replicate, and how it is handled: the feed files, `network.json` and the relayed trap bundles live on each host's `feeds` volume; the new active hub writes them again in its first cycles (`feeds rebuild` forces the feeds). A standby's worker takes the feed index (`index.json` and its signature) off its own feed site, so nobody keeps reading a frozen copy from a fenced old primary; nodes also take the newest serial among the listed feed sites. Rate limits are in memory and start empty; the role probes of nodes (`/v1/info?role=1`) have their own, larger address bucket (120 a minute). For 5 minutes after a promotion (the allowed clock difference) the API refuses every signed request (`stale_timestamp`): replication may have lost the old primary's last nonces, and nodes simply sign a new request a little later.
+
+Commands that change something (`never add`, `feeds rebuild`, `reports approve`, ...) refuse to run on a standby, fenced or not: `this hub is a standby (fenced): run it on the active hub`. Only the read-only commands, `status`, `promote` and `epoch bump` run there.
 
 ### Before you start
 
@@ -756,17 +762,28 @@ What does not replicate, and how it is handled: the feed files, `network.json` a
    SELECT pg_create_physical_replication_slot('standby');
    ```
 
-2. Copy `pg/pg_hba.conf.example` to `pg/pg_hba.conf` (not tracked) and put the **standby's** tunnel address on the `replication` line (`192.0.2.2/32`). Only that address may replicate; nothing else on the tunnel can connect.
+2. Copy `pg/pg_hba.conf.example` to `pg/pg_hba.conf` (not tracked) and put the **standby's** tunnel address on the `replication` line (`192.0.2.2/32`). Only that address may replicate; nothing else on the tunnel can connect. The hub's own services are admitted from the `hub-internal` subnet only (`HUB_INTERNAL_SUBNET`, `198.18.78.0/24` by default; the overlay fixes it). Keep the two in step if you change it.
 
 3. Set in `.env`: `HUB_REPL_BIND=192.0.2.1` (this host's tunnel address; PostgreSQL is published there and nowhere else). Optional: `HUB_REPL_MAX_WAL` (default `8GB`), the most WAL the slot may hold back while the standby is away, so a long absence cannot fill the disk.
 
-4. Restart with the replication overlay (add the tunnel overlay if you use it):
+4. Restart with the replication overlay (add the tunnel overlay if you use it). The first time, take the stack down first: the overlay gives `hub-internal` a fixed subnet, and Docker cannot change the subnet of a network that exists (the volumes are external, the data stays):
 
    ```bash
+   docker compose down
    docker compose -f docker-compose.yml -f docker-compose.replication.yml up -d
    ```
 
-5. In the host firewall, allow TCP 5432 on the WireGuard interface from the standby's tunnel address only. The overlay gives `hub-db` a route out (the `hub-repl` network): limit its outbound traffic to the peer, port 5432.
+5. Firewall the link **in the `DOCKER-USER` chain**. A published port is DNAT-ed to the container, so its packets go through `FORWARD`, never `INPUT`, and `INPUT` rules do not protect it. The overlay also gives `hub-db` a route out (the `hub-repl` bridge, so that a standby can reach its primary): limit that too. For example, with `wg0` the tunnel and `192.0.2.2` the peer (adapt the interface and addresses, and keep the rules across reboots):
+
+   ```bash
+   # inbound: only the peer reaches PostgreSQL through the tunnel
+   iptables -I DOCKER-USER -i wg0 -p tcp --dport 5432 ! -s 192.0.2.2 -j DROP
+   # outbound from the hub-repl bridge (docker network inspect: its interface name): only the
+   # peer's PostgreSQL, and the answers to the connections above
+   iptables -I DOCKER-USER -i <hub-repl bridge> -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
+   iptables -A DOCKER-USER -i <hub-repl bridge> -d 192.0.2.2 -p tcp --dport 5432 -j RETURN
+   iptables -A DOCKER-USER -i <hub-repl bridge> -j DROP
+   ```
 
 ### Set up the standby
 
@@ -817,7 +834,7 @@ NETWORK_FEED_STANDBY_URL=https://feeds-standby.example.org/v1
 NETWORK_FEED_STANDBY_KEY=<the standby's feed public key, RW...>
 ```
 
-While these hold their `<PLACEHOLDER>` values, nodes know no standby, and the release workflow still publishes (the standby lines are optional; the primary lines are not). Nodes then pin both hubs' keys and try the primary first. Participant nodes without a VPN reach the standby hosts after their next `./scripts/participant.sh direct` (it rewrites the `hubproxy` allow-list).
+While these hold their `<PLACEHOLDER>` values, nodes know no standby, and the release workflow still publishes (the standby lines are optional; the primary lines are not). Nodes then pin both hubs' keys and try the primary first. Participant nodes without a VPN get the standby hosts in their `hubproxy` allow-list with their next update (`just update` rebuilds the list from the release).
 
 ### Failover: the primary is gone
 
@@ -829,7 +846,7 @@ While these hold their `<PLACEHOLDER>` values, nodes know no standby, and the re
    docker compose run --rm hub-admin promote
    ```
 
-   It shows the replication state, asks you to type `promote`, calls `pg_promote`, raises the epoch and writes an audit row. The API and the worker see the new role within 30 seconds; nothing needs a restart. Changes the standby had not received yet (seconds, usually) are lost: a node whose batch was lost sees it as sent; the network catches up the next day.
+   It shows the replication state, asks you to type `promote`, calls `pg_promote`, raises the epoch and writes an audit row. It runs as the database owner (`HUB_OWNER_DATABASE_URL`, set by the compose file for `hub-admin` only; `hub_worker` cannot promote or touch the epoch). If it says the database did not leave recovery in time, run it again: it finishes the promotion. The API and the worker see the new role within 30 seconds; nothing needs a restart. Changes the standby had not received yet (seconds, usually) are lost: a node whose batch was lost sees it as sent; the network catches up the next day.
 4. **After the promotion**, on the new active hub: `feeds rebuild` (if the feeds are on), `status`, and the usual review queues (`reports list --state queued`). Nodes move within one worker cycle (about 15 minutes). Run `docker compose up -d` once, so that `hub-migrate` runs on the now writable database.
 
 ### Failback: back to the primary
@@ -850,8 +867,9 @@ The same steps work in the other direction: either host can be the primary, as l
 
 - The failover is manual on purpose: nobody is woken up, and nodes wait (`hub_unreachable`) until someone promotes the standby.
 - Replication is asynchronous: the last seconds before a crash can be lost.
-- A node that restarts while only an unfenced old primary answers would use it. The fence of step 2 prevents this.
-- Participant nodes without a VPN that were installed before the standby existed reach it only after `./scripts/participant.sh direct`.
+- A node starts on the first listed hub without asking which one is active, and checks the epochs a few minutes later. A node that restarts while an unfenced old primary answers can therefore send to it for those minutes. The fence of step 2 prevents this.
+- Any pinned key may sign for any listed hub: a stolen standby key can impersonate the primary too, and could claim a very high epoch or feed serial. Keys are as sensitive on both hosts (see [M40](../docs/dev/design/m40.md#8-privacy-and-trust)).
+- Participant nodes without a VPN reach the standby only once an update has rebuilt their `hubproxy` allow-list (automatic with the release that ships it).
 
 ## Health and monitoring
 

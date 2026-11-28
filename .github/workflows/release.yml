@@ -97,6 +97,17 @@ jobs:
             echo "::warning::config/network-defaults.env still holds a placeholder key (a release would be refused)"
           fi
           if [ -f "$packaged" ]; then cmp "$file" "$packaged"; fi
+      - name: Validate the network defaults with the parser nodes use
+        # M40: a malformed value or a half-set standby (URL without key) must not ship. The same
+        # strict parser the nodes run (suckerpot_netproto.defaults.from_text), in the pinned uv
+        # image of the justfile, on a read-only checkout.
+        run: |
+          set -eu
+          docker run --rm -v "$PWD:/work:ro" -w /work/netproto \
+            -e HOME=/tmp -e UV_CACHE_DIR=/tmp/uv -e UV_PROJECT_ENVIRONMENT=/tmp/venv \
+            ghcr.io/astral-sh/uv:0.13.7-python3.15-trixie-slim \
+            uv run --frozen --no-dev python -c \
+            'import pathlib; from suckerpot_netproto import defaults; defaults.from_text(pathlib.Path("/work/config/network-defaults.env").read_text("utf-8")); print("network defaults: valid")'
       - name: Work out the version and whether to publish
         id: v
         env:

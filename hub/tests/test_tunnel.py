@@ -149,12 +149,15 @@ def test_no_service_other_than_the_worker_and_admin_gets_a_new_network() -> None
     assert {n for n, s in overlay.items() if "networks" in s} == {"hub-worker", "hub-admin"}
 
 
-PICK = "hub-out${HUB_EGRESS_PROXY:+-proxy}"
+PICK = "hub-out${HUB_EGRESS_PROXY:+-proxy}${HUB_EGRESS_NETWORK:+-net}"
 
 
-def _pick(proxy: bool) -> str:
-    """What compose makes of the network entry, with and without HUB_EGRESS_PROXY."""
-    return PICK.replace("${HUB_EGRESS_PROXY:+-proxy}", "-proxy" if proxy else "")
+def _pick(proxy: bool, net: bool | None = None) -> str:
+    """What compose makes of the network entry for a given pair of settings."""
+    net = proxy if net is None else net
+    return PICK.replace("${HUB_EGRESS_PROXY:+-proxy}", "-proxy" if proxy else "").replace(
+        "${HUB_EGRESS_NETWORK:+-net}", "-net" if net else ""
+    )
 
 
 def test_egress_clients_use_the_proxy_network_only_when_a_proxy_is_set() -> None:
@@ -163,13 +166,20 @@ def test_egress_clients_use_the_proxy_network_only_when_a_proxy_is_set() -> None
     for name in ("hub-worker", "hub-admin"):
         kind, nets = doc["services"][name]["networks"]
         assert kind == "override" and nets == ["hub-internal", PICK]
-        # Without a proxy: the base file's direct route out. With one: the proxy network only.
-        assert _pick(False) == "hub-out" and _pick(True) == "hub-out-proxy"
         assert base_nets["hub-internal"] == {"internal": True}
-    egress = doc["networks"]["hub-out-proxy"]
+    assert _pick(False) == "hub-out" and _pick(True) == "hub-out-proxy-net"
+    egress = doc["networks"]["hub-out-proxy-net"]
     assert egress["external"] is True
-    # A proxy without its network fails closed: the placeholder network does not exist.
     assert egress["name"] == "${HUB_EGRESS_NETWORK:-hub-egress-network-not-set}"
+
+
+def test_a_half_set_proxy_pair_fails_closed() -> None:
+    """A proxy without its network, or a network without a proxy, names a network that no file
+    defines: compose refuses to start instead of falling back to direct egress."""
+    defined = set(_base()["networks"]) | set(_overlay()["networks"])
+    assert _pick(False, False) in defined and _pick(True, True) in defined
+    assert _pick(True, False) == "hub-out-proxy" and _pick(True, False) not in defined
+    assert _pick(False, True) == "hub-out-net" and _pick(False, True) not in defined
 
 
 def test_the_only_non_internal_networks_are_hub_public_and_the_external_one() -> None:

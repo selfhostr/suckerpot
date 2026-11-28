@@ -85,12 +85,14 @@ WORKER_TABLES = (
     "never_list, hub_audit, worker_state, payload_links, target_hosts, feed_entries, feed_runs, "
     "feed_daily, feed_allow, feed_auto_ranges, delist_challenges, delist_requests, "
     "abusech_submissions, node_roles, verify_tasks, verify_attestations, verify_daily, "
-    "trap_relay_state, hub_served_days, hub_count_snapshot, hub_epoch"
+    "trap_relay_state, hub_served_days, hub_count_snapshot"
 )
 # Tables the worker may not change once written. observatory_daily: a frozen day is never updated
 # (design M34), only inserted and, by retention, deleted.
 # recheck_assignments: the API writes them; the worker only prunes them (retention).
+# hub_epoch: read only; only the owner raises the epoch (hub-admin promote / epoch bump, M40).
 WORKER_GRANTS = (
+    "SELECT ON hub_epoch",
     "SELECT, INSERT, DELETE ON observatory_daily",
     "SELECT, DELETE ON recheck_assignments",
 )
@@ -144,8 +146,11 @@ def apply_roles(conn: Connection, env: Mapping[str, str] | None = None) -> None:
     for grant in WORKER_GRANTS:
         conn.execute(text(f'GRANT {grant} TO "{WORKER_ROLE}"'))
     conn.execute(text(f'GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO "{WORKER_ROLE}"'))
-    # M40: hub-admin (which runs as hub_worker) promotes a standby and reads the replication
-    # state. Granted here, on the primary, so that the grants reach the standby by replication
-    # (a replica cannot be changed). pg_read_all_stats only reads statistics views.
-    conn.execute(text(f'GRANT EXECUTE ON FUNCTION pg_promote(boolean, integer) TO "{WORKER_ROLE}"'))
+    # M40: hub-admin (which runs as hub_worker) reads the replication state. Granted here, on the
+    # primary, so that the grant reaches the standby by replication (a replica cannot be changed).
+    # pg_read_all_stats only reads statistics views. Promotion and the epoch row belong to the
+    # owner (hub-admin promote / epoch bump use HUB_OWNER_DATABASE_URL), never to hub_worker.
     conn.execute(text(f'GRANT pg_read_all_stats TO "{WORKER_ROLE}"'))
+    conn.execute(
+        text(f'REVOKE EXECUTE ON FUNCTION pg_promote(boolean, integer) FROM "{WORKER_ROLE}"')
+    )

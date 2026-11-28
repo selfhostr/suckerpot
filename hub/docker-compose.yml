@@ -215,6 +215,8 @@ services:
     environment:
       <<: *feed-env
       HUB_ROLE: ${HUB_ROLE:-auto}
+      # M40: promote and epoch bump only (pg_promote and the epoch row belong to the owner).
+      HUB_OWNER_DATABASE_URL: postgresql+asyncpg://hub:${HUB_DB_PASSWORD:?HUB_DB_PASSWORD must be set}@hub-db:5432/hub
       HUB_WORKER_DATABASE_URL: postgresql+asyncpg://hub_worker:${HUB_WORKER_DB_PASSWORD:?HUB_WORKER_DB_PASSWORD must be set}@hub-db:5432/hub
     # Writes the signing key into ./secrets (owned by uid 10001, mode 0700) with gen-signing-key.
     volumes:

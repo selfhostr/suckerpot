@@ -34,7 +34,7 @@ from ingest.egress import EgressClosed, EgressGate, gate_open, make_client
 
 from .config import NetworkSettings
 from .identity import Identity
-from .router import HubRouter, HubView, NoActiveHub, shared_router
+from .router import HubRouter, HubView, NoActiveHub, ProbeLimited, shared_router
 
 # Signed answers after which the router chooses the hub again (M40): the hub is a standby.
 FAILOVER_CODES: Final = frozenset({"hub_standby"})
@@ -56,6 +56,11 @@ class HubError(Exception):
 
 class HubUnavailable(Exception):
     """The hub could not be reached (timeout, refused, oversized or unreadable answer)."""
+
+
+class HubRateLimited(HubUnavailable):
+    """An unsigned 429: the hub's address limiter refused the request (no statement about the
+    hub itself, so it never moves the node to another hub)."""
 
 
 class HubNoVerify(HubUnavailable):
@@ -149,7 +154,7 @@ class HubClient:
             raise HubUnavailable("no_active_hub") from None
         try:
             return await self._exchange(chosen, method, target, payload, model, signed, identity)
-        except HubNoVerify:
+        except HubNoVerify, HubRateLimited:
             raise
         except HubError as exc:
             if exc.code in FAILOVER_CODES:
@@ -164,10 +169,17 @@ class HubClient:
         """``GET /v1/info?role=1`` of one hub (M40). None unless the answer is signed by a pinned
         key, names a pinned ``hub_key`` and speaks ``spn/1``. A hub from before M40 answers
         without ``role``: active, epoch 0."""
-        info: wire.InfoResponse = await self._call(
-            "GET", f"{API_PREFIX}/info?{INFO_ROLE_QUERY}", None, wire.InfoResponse,
-            signed=False, base=base,
-        )  # fmt: skip
+        try:
+            info: wire.InfoResponse = await self._call(
+                "GET", f"{API_PREFIX}/info?{INFO_ROLE_QUERY}", None, wire.InfoResponse,
+                signed=False, base=base,
+            )  # fmt: skip
+        except HubRateLimited:
+            raise ProbeLimited("rate_limited") from None
+        except HubError as exc:  # the hub signs the 429 of an unsigned endpoint with a nonce
+            if exc.code == "rate_limited":
+                raise ProbeLimited("rate_limited") from None
+            raise
         if PROTOCOL not in info.protocols or not sign.key_in_set(
             self.settings.hub_keys, info.hub_key
         ):
@@ -212,6 +224,8 @@ class HubClient:
         if status >= 400 and not any(_signatures(resp_headers)):
             # The hub does not sign an answer to a request it could not authenticate: that is
             # "not authenticated", never a statement by the hub. Try again later.
+            if status == 429:
+                raise HubRateLimited("rate_limited")
             raise HubUnavailable("unsigned error")
         self._verify(
             method=method,

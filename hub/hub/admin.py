@@ -147,6 +147,10 @@ def _parser() -> argparse.ArgumentParser:
     pr.add_argument(
         "--wait", type=int, default=60, metavar="SECONDS", help="how long to wait (default 60)"
     )
+    ep = sub.add_parser("epoch", help="the promotion epoch (M40)")
+    eps = ep.add_subparsers(dest="action", required=True)
+    eb = eps.add_parser("bump", help="raise the epoch on a writable hub (after a restore)")
+    eb.add_argument("--yes", action="store_true", help="do not ask for a confirmation")
 
     fk = sub.add_parser(
         "gen-feed-key", help="make the feed signing key (minisign) and print its public part"
@@ -295,7 +299,11 @@ async def run(
     actor: str | None = None,
     settings: Settings | None = None,
     ask: Ask = _ask_terminal,
+    owner: async_sessionmaker[AsyncSession] | None = None,
 ) -> int:
+    """``owner``: sessions as the database owner, for ``promote`` and ``epoch bump`` only (M40:
+    ``pg_promote`` and the epoch row are not granted to ``hub_worker``). Without it they are made
+    from ``HUB_OWNER_DATABASE_URL``."""
     args = _parser().parse_args(argv)
     if args.cmd == "gen-signing-key":
         target = args.out or (os.environ.get("HUB_SIGNING_KEY_ALT_FILE", "") if args.alt else "")
@@ -330,9 +338,26 @@ async def run(
         engine = make_engine(settings.worker_database_url)
         sessionmaker = make_sessionmaker(engine)
     who = actor or os.environ.get("HUB_ADMIN_ACTOR", "cli")
+    if args.cmd == "ranges" and args.action == "refresh":
+        if not egress_check.egress_ok(report_tunnel.proxy_url_from_env()):
+            out(egress_check.CODE)  # a proxy is set but a direct route exists: never go online
+            return 1
+    owner_engine = None
+    if owner is None and args.cmd in OWNER_COMMANDS:
+        url = os.environ.get("HUB_OWNER_DATABASE_URL", "")
+        if not url:
+            out("HUB_OWNER_DATABASE_URL is not set (the compose file of hub-admin sets it)")
+            return 2
+        owner_engine = make_engine(url)
+        owner = make_sessionmaker(owner_engine)
     try:
         async with sessionmaker() as session:
-            return await _dispatch(args, session, who, out, settings, ask)
+            if not _read_only_command(args) and args.cmd not in OWNER_COMMANDS:
+                state = await standby.read_role(session, settings or Settings.from_env())
+                if state.standby:
+                    out(f"this hub is a standby ({state.why}): run it on the active hub")
+                    return 1
+            return await _dispatch(args, session, who, out, settings, ask, owner)
     except DBAPIError as exc:
         if not _read_only(exc):
             raise
@@ -341,6 +366,28 @@ async def run(
     finally:
         if engine is not None:
             await engine.dispose()
+        if owner_engine is not None:
+            await owner_engine.dispose()
+
+
+# Commands that only read: they run on a standby too (M40). Every other command changes the
+# database or the feed files, and a standby (replica, fenced or with an unfinished promotion)
+# refuses it, so that a fenced old primary can never publish or send anything.
+READ_ONLY_COMMANDS = frozenset(
+    {
+        ("status", None), ("stats", None), ("reports", "list"), ("reports", "show"),
+        ("abusech", "list"), ("never", "list"), ("node", "list"), ("node", "roles"),
+        ("verify", "status"), ("verify", "list"), ("verify", "show"), ("feeds", "status"),
+        ("feeds", "diff"), ("allow", "list"), ("delist", "list"), ("delist", "show"),
+        ("ranges", "status"),
+    }
+)  # fmt: skip
+# They check the role themselves and run as the database owner.
+OWNER_COMMANDS = frozenset({"promote", "epoch"})
+
+
+def _read_only_command(args: argparse.Namespace) -> bool:
+    return (args.cmd, getattr(args, "action", None)) in READ_ONLY_COMMANDS
 
 
 async def _dispatch(
@@ -350,11 +397,16 @@ async def _dispatch(
     out: Out,
     settings: Settings | None = None,
     ask: Ask = _ask_terminal,
+    owner: async_sessionmaker[AsyncSession] | None = None,
 ) -> int:
     if args.cmd == "status":
         return await _status(session, out, settings or Settings.from_env())
-    if args.cmd == "promote":
-        return await _promote(args, session, who, out, settings or Settings.from_env(), ask)
+    if args.cmd in OWNER_COMMANDS:
+        assert owner is not None  # noqa: S101
+        s = settings or Settings.from_env()
+        if args.cmd == "promote":
+            return await _promote(args, session, who, out, s, ask, owner)
+        return await _epoch_bump(args, session, who, out, s, ask, owner)
     if args.cmd == "feeds":
         return await _feeds(args, session, who, out, settings)
     if args.cmd == "allow":
@@ -1264,58 +1316,95 @@ async def _promote(
     out: Out,
     settings: Settings,
     ask: Ask,
+    owner: async_sessionmaker[AsyncSession],
 ) -> int:
-    """pg_promote on a replica, then epoch + 1 (nodes refuse an active hub with a lower epoch)."""
+    """pg_promote on a replica, then epoch + 1 stamped with the new timeline. Idempotent: on a
+    database that already left recovery but whose epoch row names an older timeline (pg_promote
+    still running last time, or a crash before the bump) it finishes the bump."""
     state = await standby.read_role(session, settings)
-    if not state.in_recovery:
+    if state.fenced:
         out(
-            "this hub's database is not a replica: nothing to promote. "
-            + (
-                "It is fenced by HUB_ROLE=standby; an old primary is rebuilt as a replica, "
-                "never unfenced in place (see hub/README.md)."
-                if state.fenced
-                else "It is already the active hub."
-            )
+            "HUB_ROLE=standby is set: this hub stays a standby. An old primary is rebuilt as a "
+            "replica, never unfenced in place (see hub/README.md); on a promoted standby, remove "
+            "the fence from .env first."
         )
         return 1
-    if state.fenced:
-        out("HUB_ROLE=standby is set: remove it from .env first, or this hub stays a standby")
+    if not state.in_recovery and state.timeline_ok:
+        out(
+            "this hub's database is not a replica: nothing to promote. It is already the active hub."
+        )
         return 1
-    for line in await _replication_lines(session, state):
-        out(line)
-    out(
-        "Promote ONLY when the other hub is down or fenced (HUB_ROLE=standby, or stopped). Two "
-        "active hubs would split the network. Changes not yet received above are lost."
-    )
+    if state.in_recovery:
+        for line in await _replication_lines(session, state):
+            out(line)
+        out(
+            "Promote ONLY when the other hub is down or fenced (HUB_ROLE=standby, or stopped). Two "
+            "active hubs would split the network. Changes not yet received above are lost."
+        )
+    else:
+        out("a promotion is unfinished (the database is writable, the epoch is not bumped yet)")
     if not args.yes:
         if ask("type 'promote' to make this hub the active hub: ").strip() != "promote":
             out("nothing changed (confirm on a terminal, or pass --yes)")
             return 1
     await session.rollback()
-    ok = (
-        await session.execute(
-            text("SELECT pg_promote(true, :w)"), {"w": max(1, min(int(args.wait), 3600))}
-        )
-    ).scalar()
-    await session.commit()
-    if not ok:
-        out(f"the database did not leave recovery within {args.wait} s; run status, then retry")
-        return 1
-    row = (
-        await session.execute(
-            text(
-                "UPDATE hub_epoch SET epoch = epoch + 1, promoted_at = now() WHERE id = 1 "
-                "RETURNING epoch"
-            )
-        )
-    ).one()
-    await _audit(session, who, "hub.promote", {"epoch": int(row[0])})
-    await session.commit()
-    out(f"promoted: this hub is now the active hub, epoch {row[0]}")
+    async with owner() as own:
+        if state.in_recovery:
+            ok = (
+                await own.execute(
+                    text("SELECT pg_promote(true, :w)"), {"w": max(1, min(int(args.wait), 3600))}
+                )
+            ).scalar()
+            await own.commit()
+            if not ok:
+                out(
+                    f"the database did not leave recovery within {args.wait} s; it may still be "
+                    "promoting. This hub stays a standby until you run promote again."
+                )
+                return 1
+        epoch = await standby.bump_epoch(own)
+        await _audit(own, who, "hub.promote", {"epoch": epoch})
+        await own.commit()
+    out(f"promoted: this hub is now the active hub, epoch {epoch}")
     out(
         "Next: run 'feeds rebuild' if the feeds are on, check 'status', and keep the old primary "
         "fenced until it is rebuilt as the new standby (hub/README.md, Failback)."
     )
+    return 0
+
+
+async def _epoch_bump(
+    args: argparse.Namespace,
+    session: AsyncSession,
+    who: str,
+    out: Out,
+    settings: Settings,
+    ask: Ask,
+    owner: async_sessionmaker[AsyncSession],
+) -> int:
+    """Raise the epoch of a writable, unfenced hub: after a restore from a dump (the restored row
+    names another timeline), or to make sure nodes prefer this hub over an older copy."""
+    state = await standby.read_role(session, settings)
+    if state.in_recovery:
+        out("this hub's database is a replica: use 'promote'")
+        return 1
+    if state.fenced:
+        out("HUB_ROLE=standby is set: this hub stays a standby, nothing changed")
+        return 1
+    out(
+        f"epoch {state.epoch} -> {state.epoch + 1}: nodes will never go back to a hub with a lower "
+        "epoch. Only on the one active hub."
+    )
+    if not args.yes:
+        if ask("type 'bump' to raise the epoch: ").strip() != "bump":
+            out("nothing changed (confirm on a terminal, or pass --yes)")
+            return 1
+    await session.rollback()
+    async with owner() as own:
+        epoch = await standby.bump_epoch(own)
+        await _audit(own, who, "hub.epoch_bump", {"epoch": epoch})
+        await own.commit()
+    out(f"epoch is now {epoch}")
     return 0
 
 

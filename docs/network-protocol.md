@@ -242,6 +242,7 @@ These are the defaults. The operator can change them (see `hub/README.md`).
 | Limit | Default | Key |
 | --- | --- | --- |
 | Unsigned requests | 10 per minute and 100 per day | Address (IPv6: its /64) |
+| Role probes (`GET /v1/info?role=1`, M40) | 120 per minute and 20 000 per day, a bucket of their own | Address |
 | Failed authentications | 30 per minute | Address |
 | Enrolment challenges | 20 per 10 minutes | Address (IPv6: its /64) |
 | Signed requests | 60 per hour | Node |
@@ -362,13 +363,16 @@ The protocol string stays `spn/1`. Nothing changes for a node or a hub from befo
 
 Without the query the answer is unchanged, because a node from before M40 refuses unknown fields. A hub from before M40 ignores the query and answers without the fields; a node reads that as `active`, epoch 0.
 
-A node chooses the first listed hub whose `/v1/info?role=1` answer verifies under the pinned key set, names a pinned `hub_key`, lists `spn/1`, says `active`, and has an epoch at least as high as the highest epoch the node has seen in any verified answer (an active hub with a lower epoch is an old primary that came back without a fence). A failed call (`hub_unreachable`, an unsigned error, `hub_signature`) or a signed `hub_standby` makes the node choose again before its next call. On a later hub, the node probes the earlier ones after 10 minutes, then with a doubling wait up to 2 hours, and goes back only to a hub that is active with an epoch at least the current one. A failed call is never resent to another hub; idempotent batches (`batch_id`) make the next cycle safe.
+A node starts on the first listed hub without a probe (a standby answers `hub_standby`, which moves it). When it has to choose, it probes every listed hub and takes the first one whose `/v1/info?role=1` answer verifies under the pinned key set, names a pinned `hub_key`, lists `spn/1`, says `active`, and has an epoch at least as high as the highest epoch the node has seen in any verified answer (an active hub with a lower epoch is an old primary that came back without a fence). On a tie it keeps the hub it uses. It chooses again before its next call after a failed call (`hub_unreachable`, an unsigned error, `hub_signature`) or a signed `hub_standby`; a `rate_limited` probe says nothing about the hub, and the node keeps it. A first epoch scan runs a few minutes after start, then every 6 hours: the node moves only to a hub with a higher epoch than its own. On a later hub, the node probes the earlier ones after 10 minutes, then with a doubling wait up to 2 hours, and goes back only to a hub that is active with a **higher** epoch than the current one (a failback is a promotion). A failed call is never resent to another hub; idempotent batches (`batch_id`) make the next cycle safe.
+
+The epoch row of a hub carries the PostgreSQL timeline it was written on. A hub whose database left recovery but whose row names another timeline (a promotion not finished yet, or a restored dump) says `standby` until its operator finishes the promotion.
 
 ### A standby hub
 
 - Signed requests are checked as usual (size, headers, timestamp, signature, known key), but no nonce is stored. `GET /v1/node` and `GET /v1/network` are answered; every other signed request gets a signed `hub_standby`. A key the standby does not know also gets `hub_standby`, never `unknown_node`.
 - `POST /v1/enrol/challenge` and `POST /v1/enrol` get `hub_standby`, signed when the request carries a nonce.
-- After a promotion, a signed request whose `X-SPN-Timestamp` is earlier than the promotion is refused with `stale_timestamp` (the replica may lack the old primary's last nonces). The node signs a new request.
+- For 300 seconds after a promotion (the allowed clock difference), every signed request is refused with `stale_timestamp`: its `X-SPN-Timestamp` cannot prove that it was signed after the promotion, and the replica may lack the old primary's last nonces. The node signs a new request later.
+- A standby takes its feed index off its feed site. With several feed sites a node reads every site's `index.json` and keeps the verified one with the highest serial (the first listed on a tie).
 
 ### Node version
 
