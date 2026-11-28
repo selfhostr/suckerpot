@@ -982,15 +982,20 @@ set -- "${args[@]}"
 case "$me $1" in
   "compose ps")
     case "$*" in
-      *"--status running"*) [ -n "${SHIM_NO_SENSORS:-}" ] || printf 'sensor-ssh\nsensor-web\n' ;;
+      *"--status running"*)
+        [ -n "${SHIM_NO_SENSORS:-}" ] || printf 'sensor-ssh\nsensor-web\n'
+        for r in ${SHIM_RELAYS:-}; do echo "$r"; done ;;
       "ps -q "*) echo "cid-${!#}" ;;
     esac ;;
   "compose exec")
+    svc=$3
     shift 6  # exec -T SERVICE python -c CODE
+    yes=${SHIM_YES:-}
+    case $svc in sensor-*) ;; *) yes="$yes ${SHIM_RELAY_YES:-}" ;; esac
     for p in "$@"; do
       r=no
       [ "$p" = resolve:redis ] && r=yes
-      for y in ${SHIM_YES:-}; do [ "$y" = "$p" ] && r=yes; done
+      for y in $yes; do [ "$y" = "$p" ] && r=yes; done
       echo "$p $r"
     done ;;
   "docker inspect" | "podman inspect")
@@ -1006,7 +1011,9 @@ exit 0
 """
 
 
-def _isolation(root: Path, env_file: str, **env: str) -> subprocess.CompletedProcess[str]:
+def _isolation(
+    root: Path, env_file: str, *args: str, **env: str
+) -> subprocess.CompletedProcess[str]:
     shim = root.parent / "shim"
     for name in ("docker", "docker-compose", "podman"):
         _write_exec(shim / name, FAKE_ENGINE)
@@ -1023,7 +1030,7 @@ def _isolation(root: Path, env_file: str, **env: str) -> subprocess.CompletedPro
     (fw_root / "etc/systemd/system").mkdir(parents=True, exist_ok=True)
     env = {"SHIM_FW": "1", "SUCKERPOT_FW_ROOT": str(fw_root), **env}
     return subprocess.run(  # noqa: S603
-        ["bash", str(root / "scripts/egress-check.sh"), "--isolation"],  # noqa: S607
+        ["bash", str(root / "scripts/egress-check.sh"), *(args or ("--isolation",))],  # noqa: S607
         cwd=root,
         env={"PATH": f"{shim}:{PATH}", **env},
         capture_output=True,
@@ -1415,3 +1422,93 @@ def test_socket_group_names_the_existing_members(shims: Path, fsroot: Path) -> N
     assert result.returncode == 0, result.stderr
     assert "already exists; members: bob (each one is root-equivalent)" in result.stdout
     assert not [c for c in _calls(shims) if c.startswith("groupadd")]
+
+
+# --- egress-check.sh on a split node (M39) ------------------------------------------------------
+
+SENSORS_HOST_ENV = (
+    DOCKER_ENV + "SUCKERPOT_ROLE=sensors\nSENSORS_LINK_HOST=192.0.2.10\nSENSORS_LINK_PORT=6380\n"
+)
+CORE_ENV = DOCKER_ENV + "SUCKERPOT_ROLE=core\nSENSORS_LINK_BIND=192.0.2.10\n"
+
+
+@pytest.mark.parametrize("args", [("--isolation",), (), ("--quick",)])
+def test_a_sensors_host_checks_sensor_and_relay_isolation_in_every_mode(
+    libbox: Path, args: tuple[str, ...]
+) -> None:
+    """No VPN and no ingest there: every mode is the isolation check, plus the link."""
+    result = _isolation(libbox, SENSORS_HOST_ENV, *args, SHIM_RELAYS="sensorlink")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "FAIL" not in result.stdout and "NOTE" not in result.stdout
+    for line in (
+        "sensor-ssh: cannot reach the core's tunnel address directly",
+        "sensor-web: cannot reach the core's tunnel address directly",
+        "sensorlink is running",
+        "sensorlink: cannot resolve outside names",
+        "sensorlink: no connection to the internet",
+    ):
+        assert f"PASS  {line}" in result.stdout
+    assert "COMPOSE_PROFILES" not in result.stderr
+
+
+def test_a_sensor_that_reaches_the_core_directly_fails(libbox: Path) -> None:
+    result = _isolation(
+        libbox, SENSORS_HOST_ENV, SHIM_RELAYS="sensorlink", SHIM_YES="connect:192.0.2.10:6380"
+    )
+    assert result.returncode == 1
+    assert "FAIL  sensor-ssh: cannot reach the core's tunnel address directly" in result.stdout
+
+
+def test_sensorlink_must_run_and_stay_off_the_internet(libbox: Path) -> None:
+    missing = _isolation(libbox, SENSORS_HOST_ENV)
+    assert missing.returncode == 1
+    assert "FAIL  sensorlink is running" in missing.stdout
+    dns = _isolation(
+        libbox, SENSORS_HOST_ENV, SHIM_RELAYS="sensorlink", SHIM_RELAY_YES="resolve:example.com"
+    )
+    assert dns.returncode == 1
+    assert "FAIL  sensorlink: cannot resolve outside names" in dns.stdout
+    # A way out: a NOTE without the host firewall, a FAIL when it is in force.
+    out = {"SHIM_RELAYS": "sensorlink", "SHIM_RELAY_YES": "connect:1.1.1.1:443"}
+    loose = _isolation(libbox, SENSORS_HOST_ENV, SHIM_FW="1", **out)
+    assert loose.returncode == 0, loose.stdout
+    assert "NOTE  sensorlink: reaches the internet" in loose.stdout
+    strict = _isolation(libbox, SENSORS_HOST_ENV, SHIM_FW="0", **out)
+    assert strict.returncode == 1
+    assert "FAIL  sensorlink: no connection to the internet" in strict.stdout
+
+
+def test_the_core_checks_that_no_sensor_runs_and_corelink_is_closed(libbox: Path) -> None:
+    good = _isolation(libbox, CORE_ENV, SHIM_NO_SENSORS="1", SHIM_RELAYS="corelink")
+    assert good.returncode == 0, good.stdout + good.stderr
+    assert "PASS  no sensor runs on the core" in good.stdout
+    assert "PASS  corelink: no connection to the internet" in good.stdout
+    assert "NOTE  the sensors are checked on the sensors host" in good.stdout
+    assert "at least one sensor is running" not in good.stdout
+    stale = _isolation(libbox, CORE_ENV, SHIM_RELAYS="corelink")
+    assert stale.returncode == 1
+    assert "FAIL  no sensor runs on the core (running: sensor-ssh sensor-web" in stale.stdout
+    leak = _isolation(
+        libbox,
+        CORE_ENV,
+        SHIM_NO_SENSORS="1",
+        SHIM_RELAYS="corelink",
+        SHIM_RELAY_YES="connect:1.1.1.1:443",
+        SHIM_FW="0",
+    )
+    assert leak.returncode == 1
+    assert "FAIL  corelink: no connection to the internet" in leak.stdout
+
+
+def test_a_one_host_node_is_checked_as_before(libbox: Path) -> None:
+    """Role all: no link probe, no relay check (the outputs of the existing tests stay)."""
+    result = _isolation(libbox, DOCKER_ENV + "SUCKERPOT_ROLE=all\n", SHIM_RELAYS="sensorlink")
+    assert result.returncode == 0, result.stdout
+    assert "tunnel address" not in result.stdout
+    assert "sensorlink" not in result.stdout and "corelink" not in result.stdout
+
+
+def test_an_unknown_role_stops_the_check(libbox: Path) -> None:
+    result = _isolation(libbox, DOCKER_ENV + "SUCKERPOT_ROLE=edge\n")
+    assert result.returncode == 2
+    assert "SUCKERPOT_ROLE" in result.stderr

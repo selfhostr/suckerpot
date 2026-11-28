@@ -17,6 +17,14 @@
 # Both modes also check the isolation of the sensors (no outside DNS, no way out, no other sensor,
 # no host port), on Docker and on Podman. On Podman they also check the sp-* networks, the host
 # firewall and the boot unit, which carry guarantees that Docker gives by itself.
+#
+# A split node (M39, SUCKERPOT_ROLE in .env) is checked per host:
+#   core          the egress checks as above; the sensor part checks that no sensor runs here and
+#                 that the corelink relay has no way out (the sensors are checked on their host)
+#   sensors host  there is no egress to check (no VPN, no ingest): every mode runs the sensor
+#                 isolation checks, plus: no sensor reaches the core's tunnel address directly
+#                 (only through sensorlink), and sensorlink resolves no outside name and opens no
+#                 connection to the internet
 set -uo pipefail
 cd "$(dirname "$0")/.."
 # shellcheck source=scripts/lib/env.sh
@@ -81,8 +89,33 @@ note() { printf 'NOTE  %s\n' "$1"; }
 # probe_ok PROBE: the probe succeeded in the last sensor run ($out).
 probe_ok() { grep -qx "$1 yes" <<< "$out"; }
 
+# relay_checks SERVICE: a link relay (M39: corelink, sensorlink) resolves no outside name and opens
+# no connection to the internet. Its uplink is routed, so the second one rests on the host
+# firewall (--core-link, --sensors-link): a FAIL when it is in force, a NOTE without it.
+relay_checks() {
+  local svc=$1 host_strict=$2
+  if ! dc ps --status running --format '{{.Service}}' 2>/dev/null | grep -qx "$svc"; then
+    fail "$svc is running"
+    return 0
+  fi
+  pass "$svc is running"
+  out=$(timeout 30 "${ENGINE_DC[@]}" exec -T "$svc" python -c "$SENSOR_PROBE" "resolve:$PROBE_NAME" "connect:$PROBE_IP:443" 2>/dev/null)
+  if [ -z "$out" ]; then
+    fail "$svc: isolation probe did not run"
+    return 0
+  fi
+  if probe_ok "resolve:$PROBE_NAME"; then fail "$svc: cannot resolve outside names"; else pass "$svc: cannot resolve outside names"; fi
+  if ! probe_ok "connect:$PROBE_IP:443"; then
+    pass "$svc: no connection to the internet"
+  elif [ "$host_strict" = 1 ]; then
+    fail "$svc: no connection to the internet"
+  else
+    note "$svc: reaches the internet; install the host firewall with its link option (docs/deployment.md, \"Split across two hosts\") to close that"
+  fi
+}
+
 isolation_checks() {
-  local sensors=() probes=() reached=() host_ports=() s cid gws addrs next i p g a host_strict=0 admin admin_src dash target_ports published fwst
+  local sensors=() probes=() reached=() host_ports=() s cid gws addrs next i p g a host_strict=0 admin admin_src dash target_ports published fwst link_target
   echo "-- sensor isolation ($(engine_name))"
   if [ "$ENGINE_ID" = podman ]; then
     check "podman: every sp-* network has its options (isolate=strict, internal, no DNS on sp-ingress, sp-dashboard, sp-vpn)" \
@@ -128,9 +161,27 @@ isolation_checks() {
   [ "$ENGINE_ID" != podman ] || host_strict=1
   dash=$(env_value DASHBOARD_PORT)
   mapfile -t sensors < <(dc ps --status running --format '{{.Service}}' 2>/dev/null | grep '^sensor-' | sort -u)
+  if [ "$role" = core ]; then
+    # The core of a split node runs no sensor: its sensors are checked on the sensors host.
+    if [ "${#sensors[@]}" -eq 0 ]; then
+      pass "no sensor runs on the core (they run on the sensors host)"
+    else
+      fail "no sensor runs on the core (running: ${sensors[*]}; just up removes them)"
+    fi
+    relay_checks corelink "$host_strict"
+    note "the sensors are checked on the sensors host: run just egress-check there"
+    return 0
+  fi
   if [ "${#sensors[@]}" -eq 0 ]; then
     fail "at least one sensor is running (none is: sensor isolation not checked)"
     return 0
+  fi
+  # On a sensors host the core's tunnel address is the one place the link may go, and only
+  # sensorlink may go there: a sensor must not reach it by itself.
+  link_target=""
+  if [ "$role" = sensors ]; then
+    link_target="$(env_value SENSORS_LINK_HOST):$(env_value SENSORS_LINK_PORT)"
+    case $link_target in :*) link_target="" ;; *:) link_target="${link_target}6379" ;; esac
   fi
   # The host ports to probe: the admin SSH port (ADMIN_SSH_PORT, else what sshd is configured
   # with, else 22) and the dashboard port. When the port is only the default 22 and a sensor
@@ -168,6 +219,7 @@ isolation_checks() {
       fi
     fi
     probes=("resolve:redis" "resolve:$PROBE_NAME" "connect:$PROBE_IP:443")
+    [ -z "$link_target" ] || probes+=("connect:$link_target")
     for g in $gws; do
       for p in "${host_ports[@]}"; do probes+=("connect:$g:$p"); done
     done
@@ -182,6 +234,9 @@ isolation_checks() {
     if probe_ok "resolve:redis"; then pass "$s: resolves service names (redis)"; else fail "$s: resolves service names (redis)"; fi
     if probe_ok "resolve:$PROBE_NAME"; then fail "$s: cannot resolve outside names"; else pass "$s: cannot resolve outside names"; fi
     if probe_ok "connect:$PROBE_IP:443"; then fail "$s: no connection to the internet"; else pass "$s: no connection to the internet"; fi
+    if [ -n "$link_target" ]; then
+      if probe_ok "connect:$link_target"; then fail "$s: cannot reach the core's tunnel address directly"; else pass "$s: cannot reach the core's tunnel address directly"; fi
+    fi
     reached=()
     for g in $gws; do
       for p in "${host_ports[@]}"; do probe_ok "connect:$g:$p" && reached+=("$p"); done
@@ -210,7 +265,20 @@ isolation_checks() {
       fi
     fi
   done
+  [ "$role" != sensors ] || relay_checks sensorlink "$host_strict"
 }
+
+role=$(node_role)
+if [ "$role" = invalid ]; then
+  echo "egress-check: SUCKERPOT_ROLE must be all, core or sensors" >&2
+  exit 2
+fi
+# A sensors host has no egress of its own (no VPN, no ingest, no proxy): what can be checked there
+# is the isolation of the sensors and of sensorlink, whatever the mode.
+if [ "$role" = sensors ] && [ "$isolation_only" -eq 0 ]; then
+  echo "egress-check: sensors host of a split node: the egress is checked on the core; checking the isolation here"
+  isolation_only=1
+fi
 if [ "$isolation_only" -eq 1 ]; then
   isolation_checks
   if [ "$fails" -gt 0 ]; then
