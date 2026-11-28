@@ -112,6 +112,9 @@ DEVICES_ALLOWED: dict[str, set[str]] = {"vpn": {"/dev/net/tun"}}
 SYSCTLS_ALLOWED: dict[str, dict[str, str]] = {
     # WireGuard marks its own packets so they bypass the tunnel route.
     "vpn": {"net.ipv4.conf.all.src_valid_mark": "1"},
+    # M39: the link relays of a split node never route.
+    "corelink": {"net.ipv4.ip_forward": "0"},
+    "sensorlink": {"net.ipv4.ip_forward": "0"},
 }
 # (service, source, target): the only bind mounts, all read-only files from the repository.
 BIND_MOUNTS_ALLOWED: set[tuple[str, str, str]] = {
@@ -504,6 +507,8 @@ def _check_link(services: Mapping[str, Any], networks: Mapping[str, Any]) -> lis
             problems.append(f"service '{name}' must set dns: [\"127.0.0.1\"]")
         if _env(svc).get("RELAY_LISTEN_PORT") != "6379":
             problems.append(f"service '{name}' must listen on 6379")
+        if (svc.get("sysctls") or {}).get("net.ipv4.ip_forward") != "0":
+            problems.append(f"service '{name}' must set net.ipv4.ip_forward=0")
     core = services.get("corelink")
     if core is not None:
         if _service_networks(core) != {"sensors-link", "link-backend"}:
@@ -527,6 +532,9 @@ def _check_link(services: Mapping[str, Any], networks: Mapping[str, Any]) -> lis
             problems.append("service 'sensorlink' must not publish ports")
         if not _env(sensor).get("RELAY_TARGET_HOST", "").startswith("${SENSORS_LINK_HOST:?"):
             problems.append("service 'sensorlink' must forward to SENSORS_LINK_HOST")
+        per_source = _env(sensor).get("RELAY_MAX_PER_SOURCE", "0")
+        if not per_source.isdigit() or not 1 <= int(per_source) <= 8:
+            problems.append("service 'sensorlink' must cap connections per sensor (1 to 8)")
     redis = services.get("redis")
     if redis is not None:
         for net in _service_networks(redis):

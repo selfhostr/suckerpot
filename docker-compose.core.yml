@@ -78,6 +78,9 @@ services:
     # Docker's embedded resolver still resolves "redis"; outside names fail.
     dns: ["127.0.0.1"]
     networks: [sensors-link, link-backend]
+    # A relay never routes packets for anyone.
+    sysctls:
+      net.ipv4.ip_forward: "0"
     tmpfs:
       - /tmp:rw,noexec,nosuid,nodev,size=1m
     mem_limit: 48m

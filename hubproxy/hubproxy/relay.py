@@ -36,6 +36,9 @@ log = logging.getLogger("hubproxy.relay")
 
 CHUNK = 65536
 CONNECT_TIMEOUT_S = 10.0
+# After one direction ends (half-close or error), the other gets this long to finish, then both
+# sides are closed: a client cannot keep a slot by closing only its sending half.
+HALF_CLOSE_GRACE_S = 5.0
 REPORT_EVERY = 300.0
 # A compose service name (one label, no dot): the core's "redis". Anything with a dot would be
 # an outside name, which this relay never resolves.
@@ -71,7 +74,11 @@ class RelaySettings:
     target_port: int
     listen_port: int = 6379
     max_conns: int = 64
-    idle_s: int = 3600
+    # Per client address (0 = no per-address cap). sensorlink sets it, so one compromised sensor
+    # cannot hold every slot; corelink leaves it at 0 (every connection comes from one host).
+    max_per_source: int = 0
+    # Not longer than Valkey's own idle timeout (redis.conf: timeout 300).
+    idle_s: int = 300
 
     @classmethod
     def from_env(cls, env: Mapping[str, str]) -> RelaySettings:
@@ -80,7 +87,8 @@ class RelaySettings:
             target_port=_int(env, "RELAY_TARGET_PORT", 6379, 1, 65535),
             listen_port=_int(env, "RELAY_LISTEN_PORT", 6379, 1024, 65535),
             max_conns=_int(env, "RELAY_MAX_CONNS", 64, 1, 1024),
-            idle_s=_int(env, "RELAY_IDLE_S", 3600, 10, 86400),
+            max_per_source=_int(env, "RELAY_MAX_PER_SOURCE", 0, 0, 1024),
+            idle_s=_int(env, "RELAY_IDLE_S", 300, 10, 300),
         )
 
 
@@ -108,6 +116,7 @@ class Relay:
         default_factory=lambda: {"accepted": 0, "refused_cap": 0, "upstream_failed": 0}
     )
     _active: int = 0
+    _per_source: dict[str, int] = field(default_factory=dict)
     _server: asyncio.Server | None = None
     _tasks: set[asyncio.Task[None]] = field(default_factory=set)
 
@@ -126,12 +135,13 @@ class Relay:
     async def _pipe(self, src: asyncio.StreamReader, dst: asyncio.StreamWriter) -> None:
         try:
             while True:
+                # The read AND the write: a peer that stops reading cannot hold the slot either.
                 async with asyncio.timeout(self.settings.idle_s):
                     data = await src.read(CHUNK)
-                if not data:
-                    break
-                dst.write(data)
-                await dst.drain()
+                    if not data:
+                        break
+                    dst.write(data)
+                    await dst.drain()
         except OSError, TimeoutError, asyncio.IncompleteReadError:
             pass
         finally:
@@ -143,15 +153,28 @@ class Relay:
         task = asyncio.current_task()
         if task is not None:
             self._tasks.add(task)
+        # The client address only counts connections; it is never logged.
+        peer = writer.get_extra_info("peername")
+        source = str(peer[0]) if isinstance(peer, tuple) and peer else "?"
+        cap = self.settings.max_per_source
         try:
             if self._active >= self.settings.max_conns:
                 self.counters["refused_cap"] += 1
                 return
+            if cap and self._per_source.get(source, 0) >= cap:
+                self.counters["refused_source_cap"] = self.counters.get("refused_source_cap", 0) + 1
+                return
             self._active += 1
+            self._per_source[source] = self._per_source.get(source, 0) + 1
             try:
                 await self._relay(reader, writer)
             finally:
                 self._active -= 1
+                left = self._per_source.get(source, 1) - 1
+                if left > 0:
+                    self._per_source[source] = left
+                else:
+                    self._per_source.pop(source, None)
         finally:
             with suppress(OSError, RuntimeError):
                 writer.close()
@@ -167,9 +190,21 @@ class Relay:
             self.counters["upstream_failed"] += 1
             return
         self.counters["accepted"] += 1
+        pipes = {
+            asyncio.create_task(self._pipe(reader, up_writer)),
+            asyncio.create_task(self._pipe(up_reader, writer)),
+        }
         try:
-            await asyncio.gather(self._pipe(reader, up_writer), self._pipe(up_reader, writer))
+            # When one direction ends, the other gets a short grace, then both are closed.
+            _, pending = await asyncio.wait(pipes, return_when=asyncio.FIRST_COMPLETED)
+            if pending:
+                _, pending = await asyncio.wait(pending, timeout=HALF_CLOSE_GRACE_S)
         finally:
+            for task in pipes:
+                task.cancel()
+            for task in pipes:
+                with suppress(asyncio.CancelledError, OSError):
+                    await task
             with suppress(OSError, RuntimeError):
                 up_writer.close()
 

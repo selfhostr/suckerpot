@@ -3,6 +3,7 @@ host and the link rules of the host firewall (docs/dev/design/m39.md)."""
 
 import copy
 import os
+import re
 import stat
 import subprocess
 from collections.abc import Callable
@@ -476,18 +477,70 @@ def test_sensors_link_rule(resolv: Path) -> None:
         'iifname "sp-linkup" ct state new ip daddr $LINK_IP tcp dport $LINK_PORT counter accept'
     )
     assert forward.index(accept) == forward.index('iifname "sp-linkup" counter drop') - 1
-    assert 'iifname "sp-link" counter drop' in forward
+    assert "TUNNEL_IF" not in result.stdout and '"sp-link"' not in result.stdout
     inp = _chain(result.stdout, "input")
-    assert 'iifname { "sp-link", "sp-linkbk", "sp-linkup" } counter drop' in inp
+    assert 'iifname "sp-linkup" counter drop' in inp
 
 
-def test_core_link_rules(resolv: Path) -> None:
-    result = render(
-        "--full", "--admin-ssh-port", "2200", "--core-link", "--resolv-conf", str(resolv)
+def _core(resolv: Path, *extra: str) -> subprocess.CompletedProcess[str]:
+    return render(
+        "--full",
+        "--admin-ssh-port",
+        "2200",
+        "--core-link",
+        "--tunnel-if",
+        "wg0",
+        *extra,
+        "--resolv-conf",
+        str(resolv),
     )
+
+
+def test_core_link_rules_cover_forward_and_input(resolv: Path) -> None:
+    """Docker DNATs the published link: the tunnel must be filtered in forward, not only input."""
+    result = _core(resolv)
     assert result.returncode == 0, result.stderr
-    assert "define LINK_IP = 127.0.0.1" in result.stdout
-    assert 'iifname "sp-link" counter drop' in _chain(result.stdout, "forward")
+    assert 'define TUNNEL_IF = "wg0"' in result.stdout
+    assert "define LINK_PORT = 6379" in result.stdout
+    forward = _chain(result.stdout, "forward")
+    accept = 'iifname $TUNNEL_IF oifname "sp-link" ct state new tcp dport 6379 counter accept'
+    drop = "iifname $TUNNEL_IF ct state new counter drop"
+    assert forward.index(accept) == forward.index(drop) - 1
+    # Only the tunnel may open a connection to the relay, and the relay opens none.
+    assert 'oifname "sp-link" iifname != $TUNNEL_IF ct state new counter drop' in forward
+    assert 'iifname "sp-link" counter drop' in forward
+    # The only forward accept for the tunnel is the relay's port.
+    assert [r for r in forward if "$TUNNEL_IF" in r and r.endswith("accept")] == [accept]
+    inp = _chain(result.stdout, "input")
+    accept_in = "iifname $TUNNEL_IF ct state new tcp dport $LINK_PORT counter accept"
+    assert inp.index(accept_in) == inp.index(drop) - 1
+    assert 'iifname { "sp-link", "sp-linkbk" } counter drop' in inp
+    # No sensors-host rule on the core.
+    assert "sp-linkup" not in result.stdout
+
+
+def test_core_link_port_follows_sensors_link_port(resolv: Path) -> None:
+    result = _core(resolv, "--link-port", "16379")
+    assert result.returncode == 0, result.stderr
+    assert "define LINK_PORT = 16379" in result.stdout
+    # The relay itself still listens on 6379 inside its container (the DNAT target).
+    assert 'oifname "sp-link" ct state new tcp dport 6379' in result.stdout
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["--core-link"],
+        ["--core-link", "--tunnel-if", "sp-link"],
+        ["--core-link", "--tunnel-if", "lo"],
+        ["--core-link", "--tunnel-if", "wg0;drop"],
+        ["--core-link", "--tunnel-if", "wg0", "--link-port", "0"],
+        ["--tunnel-if", "wg0"],
+    ],
+)
+def test_core_link_refuses_bad_values(resolv: Path, args: list[str]) -> None:
+    result = render("--full", "--admin-ssh-port", "2200", *args, "--resolv-conf", str(resolv))
+    assert result.returncode == 2
 
 
 def test_one_host_rendering_has_no_split_rule(resolv: Path) -> None:
@@ -495,7 +548,7 @@ def test_one_host_rendering_has_no_split_rule(resolv: Path) -> None:
     result = render("--full", "--admin-ssh-port", "2200", "--resolv-conf", str(resolv))
     assert result.returncode == 0, result.stderr
     assert "sp-link" not in result.stdout and "LINK_IP" not in result.stdout
-    assert "#split" not in result.stdout
+    assert "#core" not in result.stdout and "#sensors" not in result.stdout
 
 
 def test_core_link_and_sensors_link_exclude_each_other(resolv: Path) -> None:
@@ -504,6 +557,8 @@ def test_core_link_and_sensors_link_exclude_each_other(resolv: Path) -> None:
         "--admin-ssh-port",
         "2200",
         "--core-link",
+        "--tunnel-if",
+        "wg0",
         "--sensors-link",
         "192.0.2.1:6379",
         "--resolv-conf",
@@ -523,3 +578,107 @@ def test_sensors_link_refuses_bad_values(resolv: Path, value: str) -> None:
 def test_scripts_are_executable() -> None:
     for name in ("split.sh", "check-role.sh"):
         assert os.access(ROOT / "scripts" / name, os.X_OK), name
+
+
+# --- Relays: resource bounds (security review) -------------------------------------------------
+
+
+def test_relays_never_route_and_sensorlink_caps_each_sensor() -> None:
+    core = load_compose([BASE, CORE])["services"]["corelink"]
+    link = load_compose([BASE, SENSORS])["services"]["sensorlink"]
+    for svc in (core, link):
+        assert svc["sysctls"] == {"net.ipv4.ip_forward": "0"}
+    assert link["environment"]["RELAY_MAX_PER_SOURCE"] == "4"
+    # corelink sees every connection from the one sensors host: no per-address cap there.
+    assert "RELAY_MAX_PER_SOURCE" not in core["environment"]
+
+
+def test_a_relay_that_may_route_is_caught() -> None:
+    compose = _broken([BASE, SENSORS], lambda c: c["services"]["sensorlink"].update(sysctls={}))
+    assert any("ip_forward" in p for p in check_compose(compose))
+    compose = _broken(
+        [BASE, SENSORS],
+        lambda c: c["services"]["sensorlink"]["environment"].pop("RELAY_MAX_PER_SOURCE"),
+    )
+    assert any("per sensor" in p for p in check_compose(compose))
+
+
+def test_valkey_bounds_client_memory_and_ingest_is_exempt() -> None:
+    conf = (ROOT / "redis" / "redis.conf").read_text()
+    assert re.search(r"^maxmemory-clients 50%$", conf, re.M)
+    entry = (ROOT / "redis" / "entrypoint.sh").read_text()
+    ingest_acl = next(line for line in entry.splitlines() if line.startswith("user ingest "))
+    assert "+client|no-evict" in ingest_acl
+    # No other CLIENT right, for ingest or anyone else.
+    assert entry.count("+client") == 1
+    main = (ROOT / "ingest" / "ingest" / "main.py").read_text()
+    assert "redis_connect_func=keep_ingest_connected" in main
+
+
+def test_link_init_keeps_the_key_out_of_engine_logs() -> None:
+    text = (ROOT / "scripts" / "split.sh").read_text()
+    run = text[text.index("out=$(ctr run") :].split("\n", 1)[0]
+    assert "--log-driver none" in run
+
+
+def test_export_never_writes_a_fixed_temporary_name(sandbox: Sandbox) -> None:
+    _out, proc = _exported(sandbox)
+    assert proc.returncode == 0, proc.stderr
+    assert not list(sandbox.root.glob("*.tmp")) and not list(sandbox.root.glob(".split-export.*"))
+    assert '"$file.tmp"' not in (ROOT / "scripts" / "split.sh").read_text()
+
+
+# --- status.sh on both hosts -------------------------------------------------------------------
+
+
+def _status(sandbox: Sandbox, role: str, ps: str, **env: str) -> tuple[int, str]:
+    from test_status import Status
+
+    st = Status(sandbox)
+    return _status_run(st, role, ps, **env)
+
+
+def _status_run(st: Any, role: str, ps: str, **env: str) -> tuple[int, str]:
+    extra = {"SUCKERPOT_ROLE": role, "SUCKERPOT_STACK_MODE": "full"}
+    if role == "sensors":
+        extra |= {"SENSORS_LINK_HOST": "192.0.2.1", "SENSORS_LINK_CA": "Y2E="}
+    st.set_env(**extra)
+    st.set_ps(ps)
+    rc, out, err = st.run(**env)
+    return rc, out + err
+
+
+SENSORS_PS = "sensorlink running healthy\nsensor-ssh running healthy\n"
+
+
+def test_sensors_status_checks_the_link_with_tls_and_login(sandbox: Sandbox) -> None:
+    rc, out = _status(sandbox, "sensors", SENSORS_PS)
+    assert "Link     up: sensor-ssh logged in" in out
+    calls = "\n".join(sandbox.calls())
+    assert "compose exec -T sensor-ssh python -m suckerpot_common.linkcheck" in calls
+    assert rc in (0, 1), out  # 1 only when the firewall is not loaded in the sandbox
+
+
+def test_sensors_status_reports_a_failed_login(sandbox: Sandbox) -> None:
+    sandbox.env["SHIM_LINKCHECK"] = "AuthenticationError"
+    rc, out = _status(sandbox, "sensors", SENSORS_PS)
+    assert rc == 2
+    assert "Link     DOWN" in out
+    assert "AuthenticationError" in out
+
+
+def test_sensors_status_without_a_sensor_checks_tcp_only(sandbox: Sandbox) -> None:
+    rc, out = _status(sandbox, "sensors", "sensorlink running healthy\n")
+    assert rc == 1
+    assert "no sensor runs to check TLS" in out
+
+
+def test_core_status_flags_a_missing_corelink(sandbox: Sandbox) -> None:
+    from test_status import HEALTHY_PS, Status
+
+    st = Status(sandbox)
+    rc, out = _status_run(st, "core", HEALTHY_PS)
+    assert rc >= 1
+    assert "corelink is not running" in out
+    rc, out = _status_run(st, "core", HEALTHY_PS + "corelink running healthy\n")
+    assert "corelink" not in out

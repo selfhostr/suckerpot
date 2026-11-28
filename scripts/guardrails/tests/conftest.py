@@ -100,6 +100,8 @@ case "$*" in
   "compose exec -T ingest printenv SUCKERPOT_RUNNING_VERSION") echo "${SHIM_INGEST_VERSION:-}" ;;
   "compose exec -T sensorlink printenv SUCKERPOT_RUNNING_VERSION") echo "${SHIM_RUNNING_VERSION:-}" ;;
   "compose exec -T sensorlink python -m hubproxy.relay --probe") exit "${SHIM_LINK_RC:-0}" ;;
+  "compose exec -T sensor-"*" python -m suckerpot_common.linkcheck")
+    echo "${SHIM_LINKCHECK:-ok}"; [ "${SHIM_LINKCHECK:-ok}" = ok ]; exit $? ;;
   "compose up"*)
     touch "$SHIM_DIR/upped"
     echo "ENV_AT_UP SUCKERPOT_VERSION=${SUCKERPOT_VERSION:-unset} DASHBOARD_PORT=${DASHBOARD_PORT:-unset} SENSOR_WEB=${SENSOR_WEB:-unset}" >> "$SHIM_LOG"

@@ -156,9 +156,11 @@ cmd_link_init() {
   image=$(redis_image)
   ctr image inspect "$image" > /dev/null 2>&1 || die "the Valkey image $image is not on this host yet (just up, or just update, first)"
   # openssl inside the node's own Valkey image, with no network, as the image's user, in a tmpfs.
-  # The CA key exists only there: it signs one certificate and is gone with the container.
+  # The CA key exists only there: it signs one certificate and is gone with the container. The
+  # server key comes back on the container's output: --log-driver none keeps it out of the engine's
+  # logs (json-file, journald), so it is only ever in this variable and then in .env.
   # shellcheck disable=SC2016 # expanded inside the container
-  out=$(ctr run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges:true \
+  out=$(ctr run --rm --log-driver none --network none --read-only --cap-drop ALL --security-opt no-new-privileges:true \
     --user 999:999 --tmpfs /w:rw,noexec,nosuid,nodev,size=1m,mode=0700,uid=999,gid=999 \
     --entrypoint /bin/sh "$image" -c '
       set -eu; umask 077; cd /w
@@ -191,7 +193,7 @@ cmd_link_init() {
 }
 
 cmd_export() {
-  local file=${1:-} force=0 caller_umask names name value n=0 s
+  local file=${1:-} force=0 caller_umask names name value n=0 s tmp
   [ -n "$file" ] || die "usage: split.sh export FILE [--force]"
   [ "${2:-}" != --force ] || force=1
   need_env
@@ -202,6 +204,10 @@ cmd_export() {
   [ ! -e "$file" ] || [ "$force" = 1 ] || die "$file exists (--force replaces it)"
   caller_umask=$(umask)
   umask 077
+  # A fresh name next to the target (never a fixed FILE.tmp another user could have planted).
+  tmp=$(mktemp "$(dirname "$file")/.split-export.XXXXXX") || die "cannot write next to $file"
+  # shellcheck disable=SC2064 # the name is fixed now
+  trap "rm -f '$tmp'" EXIT
   {
     echo "# SuckerPot split node: settings for the sensors host, exported from the core on $(date -u +%Y-%m-%d)."
     echo "# Holds the Valkey passwords of the enabled sensors. Copy it to the sensors host over SSH,"
@@ -227,9 +233,10 @@ cmd_export() {
       [ -n "$value" ] || continue
       echo "$name=$value"
     done
-  } > "$file.tmp"
-  chmod 600 "$file.tmp"
-  mv "$file.tmp" "$file"
+  } > "$tmp"
+  chmod 600 "$tmp"
+  mv -f "$tmp" "$file"
+  trap - EXIT
   umask "$caller_umask"
   n=$(grep -c '^[A-Z]' "$file" || true)
   names=$(grep -c '^REDIS_SENSOR_' "$file" || true)

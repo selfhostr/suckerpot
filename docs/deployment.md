@@ -582,7 +582,7 @@ A node can run on two machines instead of one: a **sensors host** that faces the
 :class: note
 
 - Both hosts run the same release, from M39 on.
-- The tunnel between them is yours to set up: WireGuard, managed by the operating system, outside SuckerPot. SuckerPot needs one thing from it: the sensors host must reach TCP 6379 on the core's tunnel address. On the core, allow only that port from the tunnel.
+- The tunnel between them is yours to set up: WireGuard, managed by the operating system, outside SuckerPot. SuckerPot needs one thing from it: the sensors host must reach TCP 6379 on the core's tunnel address. On the core, allow only that port from the tunnel, **in the `forward` hook as well as `input`** (see [The core's tunnel filter](#the-cores-tunnel-filter)).
 - The examples use `192.0.2.1` for the core's tunnel address and `192.0.2.2` for the sensors host. Use your own.
 ```
 
@@ -598,8 +598,47 @@ Internet ──► sensors host (DMZ)                         core (LAN)
 - **Valkey stays internal.** On the core, Valkey gets a second, TLS-only port. The `corelink` relay (`python -m hubproxy.relay`, the image of the small proxy) is published on the tunnel address only (`SENSORS_LINK_BIND`) and forwards to that TLS port. It carries bytes and never sees a password or an event.
 - **The sensors keep no route.** On the sensors host each sensor stays on its own internal network. There, `redis` is the `sensorlink` relay, which forwards to the core's tunnel address and nowhere else. The sensors speak TLS end to end with the core's Valkey and accept only the core's certificate.
 - **The same Valkey users.** Each sensor logs in with its own `sensor-<name>` user, which may only append to its own stream. Only the passwords of the enabled sensors go to the sensors host. The admin, ingest and database passwords, the TLS key, the dashboard and VPN secrets stay on the core.
+- **Bounded relays.** Each relay closes a connection idle for 5 minutes (Valkey's own idle timeout), and closes both sides once one side ends. `sensorlink` accepts at most 4 connections per sensor (each uses 2), so one compromised sensor cannot take every slot. Valkey disconnects the clients that use the most memory once all clients together pass half of `maxmemory`, so a client that never reads its replies cannot exhaust it; ingest is exempt.
 - **Link outages.** On a sensors host, a sensor keeps each event and tries again (from 0.5 s up to every 15 s) while the core cannot be reached. Events wait in the sensor's queue (5,000 events or 8 MiB per sensor), and once that is full the newest ones are dropped. The sensors keep answering attackers the whole time.
 - **Sensor health.** The dashboard computes it from the stored events, so remote sensors show up as before: active, quiet or silent. When the link is down every sensor turns quiet after 15 minutes, and `just status` on the sensors host says `Link DOWN`. The core's `.env` stays the record of which sensors are on and their ports: change them there, then export and import again (below).
+
+### The core's tunnel filter
+
+Treat the sensors host as hostile: it faces the internet, and the split is there for the day it is broken into. The core must accept exactly one thing from the tunnel, the link port, and nothing else, including through the core.
+
+An `input` rule alone does not do that. Docker publishes `corelink` with DNAT, so a connection to the link port goes through the `forward` hook, not `input`, and so does a connection to any other published port of the core (the dashboard, if it listens on a LAN address) and any packet the core would route on into your LAN. Filter `forward` too.
+
+The SuckerPot host firewall does it for you on the core: render it with `--core-link --tunnel-if wg0` (step 7). If you write your own rules instead, they must do the same. A minimal nftables table for the core (WireGuard interface `wg0`, link port 6379), loaded by the operating system before Docker:
+
+```
+table inet sp_tunnel {
+  chain input {
+    type filter hook input priority -20; policy accept;
+    iifname "wg0" ct state established,related accept
+    iifname "wg0" udp dport 51820 accept   # only if the core is the WireGuard listener on wg0
+    iifname "wg0" tcp dport 6379 ct state new accept
+    iifname "wg0" drop
+  }
+  chain forward {
+    type filter hook forward priority -20; policy accept;
+    ct state established,related accept
+    # After Docker's DNAT the destination is the corelink container, port 6379.
+    iifname "wg0" oifname "sp-link" tcp dport 6379 ct state new accept
+    iifname "wg0" drop
+    oifname "sp-link" iifname != "wg0" ct state new drop
+  }
+}
+```
+
+Keep the WireGuard port itself (UDP on the LAN interface) limited to the sensors host's address. Check from the sensors host that only the link answers: `nc -zv 192.0.2.1 6379` connects, `nc -zv 192.0.2.1 8443` and `nc -zv 192.0.2.1 22` time out.
+
+**Start order.** `corelink` binds the tunnel address, so it cannot start while the tunnel is down. If Docker starts before WireGuard at boot, `corelink` stays down until the next `just up`, and `just status` on the core says so. Make Docker wait for the tunnel with a drop-in:
+
+```bash
+sudo mkdir -p /etc/systemd/system/docker.service.d
+printf '[Unit]\nWants=wg-quick@wg0.service\nAfter=wg-quick@wg0.service\n' | sudo tee /etc/systemd/system/docker.service.d/10-wireguard.conf
+sudo systemctl daemon-reload
+```
 
 ### Move an existing node to two hosts
 
@@ -636,14 +675,14 @@ The database and the node identity (network key, pseudonym, settings) stay on th
    ```
 
    `import` builds the `.env` of the sensors host. Settings that only the core uses get random local values there, unrelated to the core's. It refuses a file that sets anything a sensors host never receives, and it never touches an existing full or core install.
-7. **Host firewall of the sensors host.** It is the full template with the link rule filled in:
+7. **Host firewalls.** Both hosts use the full template with their part of the link filled in. On the sensors host:
 
    ```bash
    scripts/host/render-firewall.sh --full --admin-ssh-port <port> --sensors-link 192.0.2.1:6379 --out /tmp/suckerpot.nft
    sudo scripts/host/install-firewall.sh /tmp/suckerpot.nft
    ```
 
-   From `sp-linkup` (the relay's uplink) it allows only new TCP connections to that address and port. On the core, render the firewall as before with `--core-link` added: it drops anything new from `sp-link`. A node on one host renders neither option and gets the same ruleset as before.
+   From `sp-linkup` (the relay's uplink) it allows only new TCP connections to that address and port. On the core, add `--core-link --tunnel-if wg0` (and `--link-port N` if `SENSORS_LINK_PORT` is not 6379) to the options you already use: from `wg0` it accepts only new TCP to the link, in `input` and in `forward`, drops everything else new from the tunnel, and lets nothing but the tunnel open a connection to `corelink` (see [The core's tunnel filter](#the-cores-tunnel-filter)). A node on one host renders none of these options and gets the same ruleset as before.
 8. **Start the sensors**: with release images, `./scripts/verify-images.sh --pull vX.Y.Z` then `just up`; from source, `just up`.
 9. **Move the port forwards** of your router from the old host to the sensors host. Then check `just status` on both hosts (the sensors host shows `Link up`) and the sensor list in **Settings** on the dashboard.
 
@@ -653,7 +692,7 @@ The database and the node identity (network key, pseudonym, settings) stay on th
 | --- | --- | --- |
 | Start, stop | `just up`, `just down` | `just up`, `just down` |
 | Update | `just update` (backup first, as always) | `just update`: no backup and no migration (there is no database); the version is read from `sensorlink` |
-| Status | `just status` | `just status`: the services, the link to the core, the firewall |
+| Status | `just status` (also says when `corelink` is down) | `just status`: the services, the link (a sensor logs in over TLS, certificate checked), the firewall |
 | Backups, restore, `psql` | as before | refused: the database is on the core |
 | Change the sensors | `just sensors ...` on the core, then export and import again | do not change them here |
 | New certificate | `./scripts/split.sh link-init --force`, `just up`, then export and import again | `just up` after the import |

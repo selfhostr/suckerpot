@@ -88,7 +88,17 @@ if [ "$(node_role)" = sensors ]; then
     case $svc in sensor-*) sensors_n=$((sensors_n + 1)) ;; esac
     case "${state:-}/${health:-}" in running/healthy | running/) ;; *) bad+="$svc(${health:-${state:-?}}) " ;; esac
   done <<< "$ps_lines"
-  if [ "$link_up" = 1 ] && dc exec -T sensorlink python -m hubproxy.relay --probe > /dev/null 2>&1; then link=up; fi
+  # The link check a sensor would make: TLS against the pinned CA, name "redis", then AUTH as that
+  # sensor's own user (python -m suckerpot_common.linkcheck, no command sent). Without a running
+  # sensor, only the relay's TCP connection to the core can be checked.
+  probe_sensor=$(printf '%s\n' "$ps_lines" | awk '$1 ~ /^sensor-/ && $2 == "running" { print $1; exit }')
+  link_detail=""
+  if [ -n "$probe_sensor" ]; then
+    link_detail=$(dc exec -T "$probe_sensor" python -m suckerpot_common.linkcheck 2> /dev/null | tr -cd 'A-Za-z_' | head -c 40 || true)
+    [ "$link_detail" != ok ] || link=up
+  elif [ "$link_up" = 1 ] && dc exec -T sensorlink python -m hubproxy.relay --probe > /dev/null 2>&1; then
+    link=tcp_only
+  fi
   if fw_installed; then
     case $(fw_state) in inactive | missing:*) firewall=not_loaded ;; *) firewall=installed ;; esac
   else
@@ -97,7 +107,7 @@ if [ "$(node_role)" = sensors ]; then
   running=$(running_version)
   rc=0
   [ -z "$bad" ] && [ "$firewall" = installed ] || rc=1
-  [ "$link" = up ] || rc=2
+  case $link in up) ;; tcp_only) [ "$rc" = 2 ] || rc=1 ;; *) rc=2 ;; esac
   core="$(env_get SENSORS_LINK_HOST):$(env_get SENSORS_LINK_PORT 6379)"
   overall=OK
   [ "$rc" != 1 ] || overall=WARNING
@@ -110,8 +120,11 @@ if [ "$(node_role)" = sensors ]; then
     echo "SuckerPot ${running:-${version:-source build}}, sensors host of a split node, $install          $overall"
     echo
     if [ "$link" = up ]; then
-      echo "Link     up: the core's Valkey answers at $core"
+      echo "Link     up: $probe_sensor logged in to the core's Valkey at $core over TLS (certificate checked)"
+    elif [ "$link" = tcp_only ]; then
+      echo "Link     the core answers on TCP at $core, but no sensor runs to check TLS and the login"
     else
+      [ -z "$link_detail" ] || echo "         ($probe_sensor: $link_detail)"
       echo "Link     DOWN: the core does not answer at $core. Events wait in each sensor's queue, then are dropped."
       echo "         Check the WireGuard tunnel and the core (just status there), and: docker compose logs sensorlink"
     fi
@@ -269,6 +282,16 @@ doc=$(printf '{"stack":%s,"install":%s,"version":%s,"running":%s,"unfinished":%s
 
 src=$(cat scripts/lib/status_render.py)
 rc=0
+# The core of a split node (M39): corelink binds the tunnel address, so it cannot start before the
+# tunnel exists (docs/deployment.md, "Split across two hosts"). The report below does not know it.
+link_note=""
+if [ "$(node_role)" = core ]; then
+  case $(printf '%s\n' "$ps_lines" | awk '$1 == "corelink" { print $2 "/" $3; exit }') in
+    running/healthy | running/) ;;
+    "") link_note="corelink is not running: the sensors host cannot reach Valkey. Is the tunnel up (ip addr show)? Then: just up" ;;
+    *) link_note="corelink is not healthy: the sensors host may not reach Valkey (docker compose logs corelink)" ;;
+  esac
+fi
 if [ "$want_json" = 1 ]; then
   printf '%s' "$doc" | dc exec -T ingest python -I -c "$src" --json || rc=$?
 elif [ "$want_brief" = 1 ]; then
@@ -276,5 +299,9 @@ elif [ "$want_brief" = 1 ]; then
 else
   # On a terminal the long lines wrap at its width (word boundaries); otherwise unchanged.
   printf '%s' "$doc" | dc exec -T ingest python -I -c "$src" | text_out 1 || rc=$?
+fi
+if [ -n "$link_note" ]; then
+  [ "$want_json" = 1 ] || echo "Link     $link_note"
+  [ "$rc" -ge 1 ] || rc=1
 fi
 exit "$rc"

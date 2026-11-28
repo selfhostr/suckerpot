@@ -56,6 +56,10 @@ def test_standard_library_only() -> None:
     assert not bad, bad
 
 
+# The relay reads the client address to enforce its per-address cap (M39), and only there.
+PEER_READ_ALLOWED = {"relay.py"}
+
+
 def test_logging_never_formats_peer_information() -> None:
     for name, tree in _trees():
         for node in ast.walk(tree):
@@ -64,4 +68,19 @@ def test_logging_never_formats_peer_information() -> None:
                 "getpeername",
                 "peername",
             }:
+                if name in PEER_READ_ALLOWED:
+                    continue
                 raise AssertionError(f"{name}: peer information is read")
+
+
+def test_relay_never_logs_the_peer() -> None:
+    """In relay.py the address only feeds a counter: no log call names it."""
+    tree = ast.parse((SRC / "relay.py").read_text())
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr in {"debug", "info", "warning", "error", "exception", "critical"}
+        ):
+            names = {n.id for n in ast.walk(node) if isinstance(n, ast.Name)}
+            assert not names & {"peer", "source"}, ast.unparse(node)

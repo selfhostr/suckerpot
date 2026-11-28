@@ -12,7 +12,7 @@ from redis.exceptions import ResponseError
 from redis.exceptions import TimeoutError as RedisTimeoutError
 
 from suckerpot_common import Event, EventPublisher
-from suckerpot_common.publisher import PublisherConfigError
+from suckerpot_common.publisher import PinnedSSLConnection, PublisherConfigError, pinned_context
 
 
 def ev(i: int = 0) -> Event:
@@ -439,7 +439,8 @@ def test_from_env_tls_and_retry(monkeypatch: pytest.MonkeyPatch) -> None:
     p = EventPublisher.from_env()
     pool = p._redis.connection_pool
     kw = pool.connection_kwargs
-    assert pool.connection_class.__name__ == "SSLConnection"
+    assert pool.connection_class is PinnedSSLConnection
+    assert kw["pinned_ca"] == CA_PEM
     assert kw["ssl_ca_data"] == CA_PEM
     assert kw["ssl_cert_reqs"] == "required"
     assert kw["ssl_check_hostname"] is True
@@ -468,3 +469,52 @@ def test_socket_timeout_is_clamped(monkeypatch: pytest.MonkeyPatch) -> None:
     assert (
         EventPublisher.from_env()._redis.connection_pool.connection_kwargs["socket_timeout"] == 2.0
     )
+
+
+# A real, public CA certificate made for these tests (its key was never kept).
+REAL_CA = """-----BEGIN CERTIFICATE-----
+MIIBhTCCASugAwIBAgIUMnLhaiSifsnvK5mtMcsgNrCuN/4wCgYIKoZIzj0EAwIw
+FzEVMBMGA1UEAwwMdGVzdC1saW5rLWNhMCAXDTI2MTEyODE4MDcxMFoYDzIxMjYx
+MTA0MTgwNzEwWjAXMRUwEwYDVQQDDAx0ZXN0LWxpbmstY2EwWTATBgcqhkjOPQIB
+BggqhkjOPQMBBwNCAASRYOssixg1WE4CHhVMt+c+lc3m5qSfJFOfP0ZHMZdB5LLc
+XeNyWVMppby0CHKDT7o3xt+LSfh+OJd6gsUxUeCMo1MwUTAdBgNVHQ4EFgQUMom3
+hj3dYEJF8oqO0quBKltAJEcwHwYDVR0jBBgwFoAUMom3hj3dYEJF8oqO0quBKltA
+JEcwDwYDVR0TAQH/BAUwAwEB/zAKBggqhkjOPQQDAgNIADBFAiEAwvgC9mWapwCm
+WEvM+Rrl01xNl4K4A2f246qcPi9TlCUCIEfG9tHVrVxnUbvj+fDRVNNOeurA+dsZ
+G2Aif/T+IC8K
+-----END CERTIFICATE-----
+"""
+
+
+def test_pinned_context_trusts_only_the_given_ca() -> None:
+    ctx = pinned_context(REAL_CA)
+    cas = ctx.get_ca_certs()
+    assert len(cas) == 1
+    assert cas[0]["subject"] == ((("commonName", "test-link-ca"),),)
+    assert ctx.verify_mode == ssl.CERT_REQUIRED
+    assert ctx.check_hostname is True
+    assert ctx.minimum_version == ssl.TLSVersion.TLSv1_2
+
+
+def test_connections_use_the_pinned_context(monkeypatch: pytest.MonkeyPatch) -> None:
+    """redis-py's own context would load the system store; ours replaces it."""
+    monkeypatch.setenv("REDIS_HOST", "redis")
+    monkeypatch.setenv("REDIS_TLS", "1")
+    monkeypatch.setenv("REDIS_TLS_CA", base64.b64encode(REAL_CA.encode()).decode())
+    conn = EventPublisher.from_env()._redis.connection_pool.make_connection()
+    ctx = conn.ssl_context.get()
+    assert len(ctx.get_ca_certs()) == 1
+    default = ssl.create_default_context()
+    assert ctx is not default
+
+
+async def test_check_link_reports_the_error_kind() -> None:
+    class Pool:
+        async def get_connection(self) -> Any:
+            raise RedisConnectionError("refused")
+
+    class R(FakeRedis):
+        connection_pool = Pool()
+
+    p = EventPublisher(host="unused", client=R())
+    assert await p.check_link() == "ConnectionError"

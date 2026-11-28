@@ -175,6 +175,8 @@ services:
       RELAY_TARGET_PORT: ${SENSORS_LINK_PORT:-6379}
       RELAY_LISTEN_PORT: "6379"
       RELAY_MAX_CONNS: "64"
+      # One compromised sensor cannot take every slot (two publisher workers per sensor).
+      RELAY_MAX_PER_SOURCE: "4"
     dns: ["127.0.0.1"]
     networks:
       link-uplink:
@@ -203,6 +205,9 @@ services:
         aliases: [redis]
       sensors-synology:
         aliases: [redis]
+    # A relay never routes packets for anyone.
+    sysctls:
+      net.ipv4.ip_forward: "0"
     tmpfs:
       - /tmp:rw,noexec,nosuid,nodev,size=1m
     mem_limit: 48m

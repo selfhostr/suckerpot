@@ -127,3 +127,93 @@ def test_main_refuses_bad_config(monkeypatch: pytest.MonkeyPatch) -> None:
     assert main([]) == 2
     monkeypatch.setenv("RELAY_TARGET_HOST", "redis")
     assert main(["--bogus"]) == 2
+
+
+async def test_per_source_cap_leaves_room_for_other_sources() -> None:
+    async with echo_server() as port:
+        relay = Relay(RelaySettings("127.0.0.1", port, listen_port=0, max_per_source=2))
+        listen = await relay.start("127.0.0.1")
+        held = []
+        for _ in range(2):
+            r, w = await asyncio.open_connection("127.0.0.1", listen)
+            w.write(b"ok")
+            assert await asyncio.wait_for(r.readexactly(2), 5) == b"ko"
+            held.append(w)
+        # A third connection from the same address is closed at once.
+        r3, w3 = await asyncio.open_connection("127.0.0.1", listen)
+        assert await asyncio.wait_for(r3.read(10), 5) == b""
+        assert relay.counters["refused_source_cap"] == 1
+        # Another address still gets through (127.0.0.2 is loopback on Linux).
+        r4, w4 = await asyncio.open_connection("127.0.0.1", listen, local_addr=("127.0.0.2", 0))
+        w4.write(b"ab")
+        assert await asyncio.wait_for(r4.readexactly(2), 5) == b"ba"
+        # Closing one frees a slot for the first address again.
+        held.pop().close()
+        await asyncio.sleep(0.2)
+        r5, w5 = await asyncio.open_connection("127.0.0.1", listen)
+        w5.write(b"xy")
+        assert await asyncio.wait_for(r5.readexactly(2), 5) == b"yx"
+        for w in (*held, w3, w4, w5):
+            w.close()
+        await relay.stop()
+
+
+async def test_half_close_does_not_keep_the_slot(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A client that closes its sending half while the upstream stays silent is closed soon."""
+    import hubproxy.relay as relay_mod
+
+    monkeypatch.setattr(relay_mod, "HALF_CLOSE_GRACE_S", 0.2)
+
+    async def silent(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        await asyncio.sleep(30)
+
+    server = await asyncio.start_server(silent, "127.0.0.1", 0)
+    port = int(server.sockets[0].getsockname()[1])
+    relay = Relay(RelaySettings("127.0.0.1", port, listen_port=0, max_conns=1))
+    listen = await relay.start("127.0.0.1")
+    reader, writer = await asyncio.open_connection("127.0.0.1", listen)
+    writer.write_eof()
+    assert await asyncio.wait_for(reader.read(10), 5) == b""
+    await asyncio.sleep(0.1)
+    assert relay._active == 0
+    writer.close()
+    await relay.stop()
+    server.close()
+
+
+async def test_a_peer_that_never_reads_is_timed_out() -> None:
+    """drain() is inside the idle timeout: a client that stops reading cannot pin the slot."""
+    gate = asyncio.Event()
+
+    async def flood(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        chunk = b"x" * 65536
+        try:
+            while not gate.is_set():
+                writer.write(chunk)
+                await writer.drain()
+        except OSError:
+            pass
+
+    server = await asyncio.start_server(flood, "127.0.0.1", 0)
+    port = int(server.sockets[0].getsockname()[1])
+    relay = Relay(RelaySettings("127.0.0.1", port, listen_port=0, idle_s=10))
+    object.__setattr__(relay.settings, "idle_s", 1)  # below the configurable floor, for speed
+    listen = await relay.start("127.0.0.1")
+    _, writer = await asyncio.open_connection("127.0.0.1", listen)  # never reads
+    for _ in range(50):
+        await asyncio.sleep(0.2)
+        if relay._active == 0 and relay.counters["accepted"] == 1:
+            break
+    assert relay._active == 0
+    gate.set()
+    writer.close()
+    await relay.stop()
+    server.close()
+
+
+def test_idle_is_capped_at_valkeys_timeout() -> None:
+    assert RelaySettings.from_env({"RELAY_TARGET_HOST": "redis"}).idle_s == 300
+    with pytest.raises(ConfigError):
+        RelaySettings.from_env({"RELAY_TARGET_HOST": "redis", "RELAY_IDLE_S": "3600"})
+    s = RelaySettings.from_env({"RELAY_TARGET_HOST": "redis", "RELAY_MAX_PER_SOURCE": "4"})
+    assert s.max_per_source == 4

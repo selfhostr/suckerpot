@@ -4,7 +4,8 @@
 #
 #   render-firewall.sh --participant --admin-ssh-port N [--out FILE]
 #   render-firewall.sh --full --admin-ssh-port N [--dashboard-port N] [--vpn-endpoint IP:PORT]
-#                      [--core-link | --sensors-link IP:PORT] [--out FILE]
+#                      [--core-link --tunnel-if IF [--link-port N] | --sensors-link IP:PORT]
+#                      [--out FILE]
 #
 # Common options:
 #   --dns IP           an upstream resolver for hubproxy's DNS (repeat it); replaces the ones read
@@ -16,13 +17,18 @@
 #   --vpn-endpoint IP:PORT
 #                      participant with a VPN, or full mode with the egress profile: the one
 #                      WireGuard endpoint sp-vpn may reach. Without it, sp-vpn may open nothing.
-#   --core-link        the core of a split node (M39): add the rules of the link relay (sp-link
-#                      and sp-linkbk never reach the host, nothing new leaves sp-link).
+#   --core-link --tunnel-if IF [--link-port N]
+#                      the core of a split node (M39). IF is the WireGuard interface to the sensors
+#                      host (wg0), N is SENSORS_LINK_PORT (default 6379). From IF only new TCP to
+#                      the link is accepted, to the host (input) and through it (forward, where
+#                      Docker's DNAT of the published port lands); everything else new from IF is
+#                      dropped, nothing but IF may open a connection to the relay (sp-link), and
+#                      the relay networks never reach the host.
 #   --sensors-link IP:PORT
-#                      the sensors host of a split node (M39): the same rules, and sp-linkup may
-#                      open TCP to the core's tunnel address and link port only (SENSORS_LINK_HOST
-#                      and SENSORS_LINK_PORT in .env). Without either option the ruleset has no
-#                      split rule at all ("#split: " lines of the template are removed).
+#                      the sensors host of a split node (M39): sp-linkup may open TCP to the core's
+#                      tunnel address and link port only (SENSORS_LINK_HOST, SENSORS_LINK_PORT).
+#   Without these options the ruleset has no split rule at all (the "#core: " and "#sensors: "
+#   lines of the template are removed).
 #   --allow-bridge NAME
 #                      accept a bridge that is not Docker's but matches br-* or sp-* (repeat it);
 #                      see "Bridges" below. Only when you know what that bridge carries.
@@ -81,6 +87,8 @@ dashboard_port=8443
 vpn_endpoint=""
 sensors_link=""
 core_link=0
+tunnel_if=""
+link_port_opt=""
 out=""
 resolv_conf=/etc/resolv.conf
 systemd_resolv_conf=/run/systemd/resolve/resolv.conf
@@ -99,7 +107,7 @@ while [ "$#" -gt 0 ]; do
       mode=${1#--}
       shift
       ;;
-    --admin-ssh-port | --dashboard-port | --vpn-endpoint | --sensors-link | --out | --dns | --resolv-conf | --systemd-resolv-conf | --allow-bridge | --engine)
+    --admin-ssh-port | --dashboard-port | --vpn-endpoint | --sensors-link | --tunnel-if | --link-port | --out | --dns | --resolv-conf | --systemd-resolv-conf | --allow-bridge | --engine)
       need_value "$@"
       case $1 in
         --allow-bridge) allow_bridges+=("$2") ;;
@@ -108,6 +116,8 @@ while [ "$#" -gt 0 ]; do
         --dashboard-port) dashboard_port=$2 ;;
         --vpn-endpoint) vpn_endpoint=$2 ;;
         --sensors-link) sensors_link=$2 ;;
+        --tunnel-if) tunnel_if=$2 ;;
+        --link-port) link_port_opt=$2 ;;
         --out) out=$2 ;;
         --dns) dns+=("$2") ;;
         --resolv-conf) resolv_conf=$2 ;;
@@ -150,11 +160,23 @@ fi
 
 link_ip=127.0.0.1
 link_port=6379
-split=$core_link
+role_rules=""
 [ "$core_link" = 0 ] || [ -z "$sensors_link" ] || die "choose one of --core-link and --sensors-link"
-[ "$core_link" = 0 ] || [ "$mode" = full ] || die "--core-link is only for --full (a split node is a full install)"
+if [ "$core_link" = 1 ]; then
+  role_rules=core
+  [ "$mode" = full ] || die "--core-link is only for --full (a split node is a full install)"
+  [ -n "$tunnel_if" ] || die "--core-link needs --tunnel-if IF (the WireGuard interface to the sensors host, such as wg0)"
+  [[ $tunnel_if =~ ^[A-Za-z0-9_.-]{1,15}$ ]] || die "--tunnel-if: '$tunnel_if' is not an interface name"
+  case $tunnel_if in lo | docker0 | br-* | sp-* | veth*) die "--tunnel-if must be the tunnel interface, not $tunnel_if" ;; esac
+  if [ -n "$link_port_opt" ]; then
+    valid_port "$link_port_opt" || die "--link-port must be a port number"
+    link_port=$link_port_opt
+  fi
+else
+  [ -z "$tunnel_if$link_port_opt" ] || die "--tunnel-if and --link-port go with --core-link"
+fi
 if [ -n "$sensors_link" ]; then
-  split=1
+  role_rules=sensors
   [ "$mode" = full ] || die "--sensors-link is only for --full (a split node is a full install)"
   link_ip=${sensors_link%:*}
   link_port=${sensors_link##*:}
@@ -292,10 +314,14 @@ fi
 rendered=$(
   awk -v admin="$admin_port" -v dash="$dashboard_port" -v vip="$vpn_ip" -v vport="$vpn_port" \
     -v dnsset="$hubgate_dns" -v vpn="$vpn_endpoint" -v engine="$engine" \
-    -v lip="$link_ip" -v lport="$link_port" -v splitnode="$split" '
-    /^#split:/ {
-      if (splitnode != "1") next
-      sub(/^#split: ?/, "")
+    -v lip="$link_ip" -v lport="$link_port" -v rolerules="$role_rules" -v tif="$tunnel_if" '
+    /^#core:/ {
+      if (rolerules != "core") next
+      sub(/^#core: ?/, "")
+    }
+    /^#sensors:/ {
+      if (rolerules != "sensors") next
+      sub(/^#sensors: ?/, "")
     }
     /^#podman:/ {
       if (engine != "podman") next
@@ -308,6 +334,7 @@ rendered=$(
     /^define HUBGATE_DNS = /       { print "define HUBGATE_DNS = " dnsset; next }
     /^define LINK_IP = /           { print "define LINK_IP = " lip; next }
     /^define LINK_PORT = /         { print "define LINK_PORT = " lport; next }
+    /^define TUNNEL_IF = /         { print "define TUNNEL_IF = \"" tif "\""; next }
     /^ *# @VPN_ACCEPT@$/ {
       if (vpn != "") {
         sub(/# @VPN_ACCEPT@/, "iifname \"sp-vpn\" ct state new ip daddr " vip " udp dport " vport " counter accept")

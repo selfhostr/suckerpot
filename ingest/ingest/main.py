@@ -9,6 +9,7 @@ import signal
 from typing import Any
 
 from redis.asyncio import Redis
+from redis.exceptions import ResponseError
 from suckerpot_db import create_engine, create_session_factory
 from suckerpot_db.diskguard import max_db_bytes
 from suckerpot_db.secretbox import SecretBox, SecretError, box_from_env
@@ -102,6 +103,22 @@ def build_feed_worker(features: FeatureSettings, factory: Any) -> FeedWorker:
     return FeedWorker(features, feed, SqlFeedStore(factory))
 
 
+async def keep_ingest_connected(conn: Any) -> None:
+    """Connection hook: log in as usual, then ``CLIENT NO-EVICT on``.
+
+    Valkey evicts the clients that use the most memory once all clients together pass
+    ``maxmemory-clients`` (redis/redis.conf). A batch read by ingest can be the biggest client for
+    a moment; it must never be the one evicted, or it would read the same batch again and again.
+    The ingest ACL allows exactly this subcommand. An older broker without the right only logs.
+    """
+    await conn.on_connect()
+    try:
+        await conn.send_command("CLIENT", "NO-EVICT", "on")
+        await conn.read_response()
+    except ResponseError as exc:
+        log.warning("could not mark the ingest connection no-evict (%s)", type(exc).__name__)
+
+
 async def run() -> None:
     settings = Settings.from_env()
     if missing := missing_default_streams(settings.streams):
@@ -116,6 +133,7 @@ async def run() -> None:
         lib_version=None,
         socket_timeout=settings.block_ms / 1000 + 10,
         socket_connect_timeout=5,
+        redis_connect_func=keep_ingest_connected,
     )
     engine = create_engine()
     factory = create_session_factory(engine)
