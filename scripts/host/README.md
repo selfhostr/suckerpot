@@ -176,9 +176,10 @@ if the Docker networks are created later.
 
 ## Verify
 
-Split node: on the core and on the sensors host, `just egress-check` also checks the link relay
-(`corelink`, `sensorlink`) has no way out once the table with `--core-link` or `--sensors-link`
-is loaded, and on the sensors host that no sensor reaches the core's tunnel address by itself.
+Split node: on the core and on the sensors host, `just egress-check` also checks that the link
+relay (`corelink`, `sensorlink`) has no way out (a FAIL otherwise: a split node needs the table
+with `--core-link` or `--sensors-link`), and on the sensors host that no sensor reaches the
+core's tunnel address by itself.
 
 Egress: with the `egress` profile up, run `just egress-check`, then
 `sudo nft list table inet suckerpot_host`. The `sp-vpn` accept rule counts the tunnel
@@ -327,27 +328,36 @@ IN DROP -p tcp -dport 8443 # SuckerPot: port 8443 from nowhere else
 ### Split node (`--role`)
 
 A node [split across two hosts](../../docs/deployment.md#split-across-two-hosts) runs on two VMs,
-and each gets its own file. Pass `--role` and the LAN address of the other VM (the endpoint of the
-WireGuard tunnel); `--link-port N` when WireGuard does not listen on 51820:
+and each gets its own file. Pass `--role` and **every** address of the other VM, IPv4 and IPv6,
+with `--link-peer` (repeat it): the split rules know only the addresses listed. `--link-port N`
+when WireGuard does not listen on 51820.
 
 ```
-# the sensors VM (DMZ): the core is 192.0.2.10
-scripts/host/proxmox-firewall.sh --vmid 211 ... --role sensors --link-peer 192.0.2.10
-# the core VM (LAN): the sensors VM is 192.0.2.11
-scripts/host/proxmox-firewall.sh --vmid 210 ... --role core --link-peer 192.0.2.11
+# the sensors VM (DMZ, 192.0.2.11 and 2001:db8::11): the core is 192.0.2.10 and 2001:db8::10
+scripts/host/proxmox-firewall.sh --vmid 211 ... --role sensors \
+  --link-peer 192.0.2.10 --link-peer 2001:db8::10 --vm-addr 192.0.2.11 --vm-addr 2001:db8::11
+# the core VM (LAN)
+scripts/host/proxmox-firewall.sh --vmid 210 ... --role core \
+  --link-peer 192.0.2.11 --link-peer 2001:db8::11 --private-port 8443 --private-from-admin
 ```
 
-| Role | Added rules | Why |
-| --- | --- | --- |
-| `sensors` | `OUT ACCEPT -dest <core> -p udp -dport 51820`, before the private-range drops | The tunnel to the core, and nothing else of it or of the LAN. |
-| `core` | `OUT DROP -dest <sensors VM>` right after the DHCP drops; `IN ACCEPT -source <sensors VM> -p udp -dport 51820` and `IN DROP -source <sensors VM>` before the admin rules | The sensors VM is treated as hostile: it reaches the WireGuard port only, never the admin SSH or a private port, even when `--admin-from` or `--private-from` covers it, and the core never opens a connection to it. |
+| Role | Options | Added rules | Why |
+| --- | --- | --- | --- |
+| `sensors` | `policy_out: DROP` (`ACCEPT` with `--open-out`), `dhcp: 1`, `ndp: 1` | `--vm-addr` is required. `OUT ACCEPT -dest <core> -p udp -dport 51820` then `OUT DROP -dest <core>` per core address, before the private-range drops; unless `--open-out`, NTP to the gateway before the drops and, after them, `OUT ACCEPT` of udp 123, tcp 443 and tcp 80 | The tunnel to the core and nothing else of it, from the sensors VM's own addresses only. Outbound, only what updates need: DNS, NTP, HTTPS (images, git, Sigstore, OS updates), HTTP (package mirrors). Answers to attackers are established traffic and pass. |
+| `core` | `policy_in: DROP`, `dhcp: 1`, `ndp: 1` | `OUT DROP -dest <sensors VM>` right after the DHCP drops; `IN ACCEPT -source <sensors VM> -p udp -dport 51820` and `IN DROP -source <sensors VM>` before the admin rules, per address | The core answers only the admin port, the private ports and WireGuard. The sensors VM reaches the WireGuard port only, never the admin SSH or a private port, even when `--admin-from` or `--private-from` covers it, and the core never opens a connection to it. |
+
+Limits. The strict outbound policy narrows the sensors VM's way out, it does not close it: a
+compromised sensors VM can still reach any public host on TCP 443, TCP 80 and UDP 123. Use
+`--open-out` only for an agent that needs another port (the script warns). The rules know the
+addresses you list: give them all, and keep `--admin-from` and `--private-from` off the DMZ.
 
 Proxmox accepts established traffic before these rules, so the tunnel's replies pass. Since the
 core never starts a connection to the sensors VM, the sensors host must be the side that starts
 the tunnel: `Endpoint` and `PersistentKeepalive = 25` in its WireGuard settings, no `Endpoint`
 for it on the core. Without `--role` (or with `--role all`) the file is exactly what it was.
-The options stay the same for both roles. Inside the VMs, the nftables table still needs its
-link option (`--core-link` or `--sensors-link`).
+Moving a VM to a role changes its options, which the script cannot tell from options you set
+yourself: `--apply` then asks for `--replace` (the backup keeps the old file). Inside the VMs,
+the nftables table still needs its link option (`--core-link` or `--sensors-link`).
 
 ### Source addresses (`--vm-addr`)
 
@@ -384,7 +394,8 @@ Optional: `--gateway-all` (every port of the gateway), `--dns ADDR` (another res
 IPv4 or IPv6; repeat it), `--allow-out ADDR` (another LAN host, every port; repeat it),
 `--vm-addr ADDR` and `--vm-nic NAME` (see above), `--private-port N`
 (repeat it), `--private-from ADDR` (repeat it), `--private-from-admin`, `--role all|core|sensors`
-with `--link-peer ADDR` and `--link-port N` (a split node, see above), `--apply`, `--replace`,
+with `--link-peer ADDR` (repeat it), `--link-port N` and `--open-out` (a split node, see above),
+`--apply`, `--replace`,
 `--set-nic-firewall`, `--undo`.
 
 Every value is checked before anything else happens (whole numbers for ports, real IPv4 and
