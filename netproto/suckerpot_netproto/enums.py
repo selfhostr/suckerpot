@@ -8,6 +8,10 @@ from typing import Final
 PROTOCOL: Final = "spn/1"
 API_PREFIX: Final = "/v1"
 USER_AGENT: Final = "spn-node/1"
+# M40: ``GET /v1/info?role=1`` adds ``role`` and ``epoch``; ``POST /v1/observations?version=``
+# carries the node's SuckerPot version (signed with the path, ignored by older hubs).
+INFO_ROLE_QUERY: Final = "role=1"
+VERSION_PARAM: Final = "version"
 
 SERVICES: Final[frozenset[str]] = frozenset(
     "ssh telnet web rdp redis docker mysql adb mssql smb sip synology".split()
@@ -61,3 +65,13 @@ RESERVED_FIELDS: Final[frozenset[str]] = frozenset({"credentials"})
 
 def is_valid_tag(tag: str) -> bool:
     return tag in TAGS_V1 or CVE_TAG.fullmatch(tag) is not None
+
+
+_VERSION = re.compile(r"^v?(\d{1,4}\.\d{1,4}\.\d{1,4}(?:-[0-9A-Za-z][0-9A-Za-z.]{0,23})?)$")
+
+
+def software_version(value: str | None) -> str | None:
+    """The normalised SuckerPot version (``0.16.0``, ``0.16.0-rc.1``) or None for anything else
+    (``dev``, a commit, garbage). The node sends only this form; the hub stores only this form."""
+    m = _VERSION.fullmatch((value or "").strip())
+    return m.group(1) if m else None

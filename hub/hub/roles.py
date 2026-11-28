@@ -47,7 +47,9 @@ def scram_verifier(password: str, salt: bytes | None = None) -> str:
 API_GRANTS = (
     "SELECT, INSERT, DELETE ON nodes",
     "UPDATE (last_active_day, last_batch_day, pseudonym, pseudonym_key, pseudonym_changed_day, "
-    "country, show_country) ON nodes",
+    "country, show_country, software) ON nodes",
+    # M40: the role and the promotion epoch (``/v1/info?role=1``, the post-promotion fence).
+    "SELECT ON hub_epoch",
     "SELECT, INSERT, DELETE ON enrol_challenges",
     # Days the API served (dormant.py): written once a day per process, never deleted by the API.
     "SELECT, INSERT, UPDATE ON hub_served_days",
@@ -83,7 +85,7 @@ WORKER_TABLES = (
     "never_list, hub_audit, worker_state, payload_links, target_hosts, feed_entries, feed_runs, "
     "feed_daily, feed_allow, feed_auto_ranges, delist_challenges, delist_requests, "
     "abusech_submissions, node_roles, verify_tasks, verify_attestations, verify_daily, "
-    "trap_relay_state, hub_served_days, hub_count_snapshot"
+    "trap_relay_state, hub_served_days, hub_count_snapshot, hub_epoch"
 )
 # Tables the worker may not change once written. observatory_daily: a frozen day is never updated
 # (design M34), only inserted and, by retention, deleted.
@@ -142,3 +144,8 @@ def apply_roles(conn: Connection, env: Mapping[str, str] | None = None) -> None:
     for grant in WORKER_GRANTS:
         conn.execute(text(f'GRANT {grant} TO "{WORKER_ROLE}"'))
     conn.execute(text(f'GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO "{WORKER_ROLE}"'))
+    # M40: hub-admin (which runs as hub_worker) promotes a standby and reads the replication
+    # state. Granted here, on the primary, so that the grants reach the standby by replication
+    # (a replica cannot be changed). pg_read_all_stats only reads statistics views.
+    conn.execute(text(f'GRANT EXECUTE ON FUNCTION pg_promote(boolean, integer) TO "{WORKER_ROLE}"'))
+    conn.execute(text(f'GRANT pg_read_all_stats TO "{WORKER_ROLE}"'))

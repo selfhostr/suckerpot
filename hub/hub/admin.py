@@ -3,7 +3,7 @@
 Commands: gen-signing-key, gen-feed-key, show-public-key, reports list|show|approve|cancel,
 abusech list|approve|reject|cancel, target dispute, never add|remove|list,
 node list|expire|suspend|unsuspend|role grant|role revoke|roles, verify status|list|show|approve|refuse,
-stats, feeds
+stats, status, promote (M40: role, replication, fleet versions; a standby becomes active), feeds
 status|diff|release|discard|pause|resume|rebuild, allow add|remove|list, delist
 list|show|accept|reject, ranges status|refresh. Every change writes ``hub_audit`` with the action
 and counts only (no node data, no addresses). Key generation touches no database.
@@ -22,11 +22,12 @@ from pathlib import Path
 from typing import Any
 
 from sqlalchemy import text
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from suckerpot_netproto import blind, sign
 from suckerpot_netproto.feeds import minisign
 
-from . import abusech, dormant, egress_check, reputation
+from . import abusech, dormant, egress_check, reputation, standby
 from .config import ConfigError, Settings, load_signing_key
 from .db import make_engine, make_sessionmaker, utcnow
 from .feeds import job as feed_job
@@ -140,6 +141,12 @@ def _parser() -> argparse.ArgumentParser:
     )
 
     sub.add_parser("stats")
+    sub.add_parser("status", help="role (active or standby), replication and node versions (M40)")
+    pr = sub.add_parser("promote", help="turn this standby hub into the active hub (M40)")
+    pr.add_argument("--yes", action="store_true", help="do not ask for a confirmation")
+    pr.add_argument(
+        "--wait", type=int, default=60, metavar="SECONDS", help="how long to wait (default 60)"
+    )
 
     fk = sub.add_parser(
         "gen-feed-key", help="make the feed signing key (minisign) and print its public part"
@@ -326,6 +333,11 @@ async def run(
     try:
         async with sessionmaker() as session:
             return await _dispatch(args, session, who, out, settings, ask)
+    except DBAPIError as exc:
+        if not _read_only(exc):
+            raise
+        out("this hub is a standby (its database is a read-only replica): run it on the active hub")
+        return 1
     finally:
         if engine is not None:
             await engine.dispose()
@@ -339,6 +351,10 @@ async def _dispatch(
     settings: Settings | None = None,
     ask: Ask = _ask_terminal,
 ) -> int:
+    if args.cmd == "status":
+        return await _status(session, out, settings or Settings.from_env())
+    if args.cmd == "promote":
+        return await _promote(args, session, who, out, settings or Settings.from_env(), ask)
     if args.cmd == "feeds":
         return await _feeds(args, session, who, out, settings)
     if args.cmd == "allow":
@@ -538,13 +554,16 @@ async def _abusech_cancel(
     return 0 if count else 1
 
 
+MEMBER_HEADER = "node\tpseudonym\tjoined\tlast_contact\tlast_batch\tversion\tstate\texpires"
+
+
 def _member_line(m: dormant.MemberRow) -> str:
     state = "active" if m.counted else "dormant"
     if m.standing != "active":
         state += f",{m.standing}"
     return (
         f"{m.fingerprint}\t{_safe(m.pseudonym or '-')}\t{m.enrolled_day}\t{m.last_active_day}\t"
-        f"{m.last_batch_day or '-'}\t{state}\t{m.expires_day}"
+        f"{m.last_batch_day or '-'}\t{_safe(m.software or '-')}\t{state}\t{m.expires_day}"
     )
 
 
@@ -570,7 +589,7 @@ async def _members(
         inactive_days=args.inactive if args.action == "list" else None,
     )
     if args.action == "list":
-        out("node\tpseudonym\tjoined\tlast_contact\tlast_batch\tstate\texpires")
+        out(MEMBER_HEADER)
         for m in rows:
             out(_member_line(m))
         dormant_count = sum(1 for m in rows if not m.counted)
@@ -584,7 +603,7 @@ async def _members(
             out(f"{_safe(fp)}: " + ("no node has that fingerprint" if not hits else "ambiguous"))
             return 1
         chosen.append(hits[0])
-    out("node\tpseudonym\tjoined\tlast_contact\tlast_batch\tstate\texpires")
+    out(MEMBER_HEADER)
     for m in chosen:
         out(_member_line(m))
     out(
@@ -1145,6 +1164,158 @@ async def _ranges(
     await _audit(session, who, "ranges.refresh", {"prefixes": count})
     await session.commit()
     out(f"refreshed {count} prefixes")
+    return 0
+
+
+# --- M40: standby, promotion, replication ----------------------------------------------------
+
+
+def _read_only(exc: DBAPIError) -> bool:
+    """A write refused by a hot standby (SQLSTATE 25006, read_only_sql_transaction)."""
+    state = getattr(exc.orig, "sqlstate", None) or getattr(exc.orig, "pgcode", None)
+    return state == "25006" or "read-only transaction" in str(exc.orig)
+
+
+async def _replication_lines(session: AsyncSession, state: standby.RoleState) -> list[str]:
+    """The replication state, from the side this hub is on. Statistics views only."""
+    lines: list[str] = []
+    if state.in_recovery:
+        row = (
+            await session.execute(
+                text(
+                    "SELECT (SELECT status FROM pg_stat_wal_receiver LIMIT 1) AS receiver, "
+                    "pg_last_wal_receive_lsn() AS received, pg_last_wal_replay_lsn() AS replayed, "
+                    "pg_wal_lsn_diff(pg_last_wal_receive_lsn(), pg_last_wal_replay_lsn()) AS behind, "
+                    "extract(epoch FROM now() - pg_last_xact_replay_timestamp()) AS age"
+                )
+            )
+        ).one()
+        lines.append(f"receiver: {row.receiver or 'not connected'}")
+        lines.append(f"received: {row.received or '-'}  replayed: {row.replayed or '-'}")
+        behind = "-" if row.behind is None else f"{int(row.behind)} bytes"
+        age = "-" if row.age is None else f"{max(0, int(row.age))} s"
+        lines.append(f"replay lag: {behind} not replayed; last replayed change {age} ago")
+        lines.append(
+            "(the age grows while the primary is idle; a receiver that is not 'streaming' is the "
+            "real alarm)"
+        )
+        return lines
+    standbys = (
+        await session.execute(
+            text(
+                "SELECT application_name, state, sync_state, "
+                "pg_wal_lsn_diff(pg_current_wal_lsn(), replay_lsn) AS behind, "
+                "extract(epoch FROM replay_lag) AS lag FROM pg_stat_replication ORDER BY 1"
+            )
+        )
+    ).all()
+    if not standbys:
+        lines.append("standbys: none connected")
+    for r in standbys:
+        behind = "-" if r.behind is None else f"{int(r.behind)} bytes"
+        lag = "-" if r.lag is None else f"{r.lag:.1f} s"
+        lines.append(
+            f"standby {_safe(r.application_name or '-')}: {r.state}, {r.sync_state}, "
+            f"behind {behind}, replay lag {lag}"
+        )
+    slots = (
+        await session.execute(
+            text(
+                "SELECT slot_name, active, "
+                "pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn) AS held, wal_status "
+                "FROM pg_replication_slots WHERE slot_type = 'physical' ORDER BY 1"
+            )
+        )
+    ).all()
+    for r in slots:
+        held = "-" if r.held is None else f"{int(r.held) // (1024 * 1024)} MiB"
+        lines.append(
+            f"slot {_safe(r.slot_name)}: {'active' if r.active else 'INACTIVE'}, holds {held} of "
+            f"WAL ({r.wal_status or '-'})"
+        )
+    return lines
+
+
+async def _status(session: AsyncSession, out: Out, settings: Settings) -> int:
+    state = await standby.read_role(session, settings)
+    out(f"role: {state.role} ({state.why})")
+    promoted = state.promoted_at.isoformat() if state.promoted_at else "never"
+    out(f"epoch: {state.epoch} (last promotion: {promoted})")
+    if state.fenced and not state.in_recovery:
+        out("fenced by HUB_ROLE=standby: this hub never writes; rebuild it as a replica")
+    for line in await _replication_lines(session, state):
+        out(line)
+    versions = (
+        await session.execute(
+            text(
+                "SELECT coalesce(software, '-') AS v, count(*) AS n FROM nodes "
+                "GROUP BY 1 ORDER BY 2 DESC, 1"
+            )
+        )
+    ).all()
+    out("node versions: " + (", ".join(f"{_safe(r.v)} {r.n}" for r in versions) or "no node"))
+    return 0
+
+
+async def _promote(
+    args: argparse.Namespace,
+    session: AsyncSession,
+    who: str,
+    out: Out,
+    settings: Settings,
+    ask: Ask,
+) -> int:
+    """pg_promote on a replica, then epoch + 1 (nodes refuse an active hub with a lower epoch)."""
+    state = await standby.read_role(session, settings)
+    if not state.in_recovery:
+        out(
+            "this hub's database is not a replica: nothing to promote. "
+            + (
+                "It is fenced by HUB_ROLE=standby; an old primary is rebuilt as a replica, "
+                "never unfenced in place (see hub/README.md)."
+                if state.fenced
+                else "It is already the active hub."
+            )
+        )
+        return 1
+    if state.fenced:
+        out("HUB_ROLE=standby is set: remove it from .env first, or this hub stays a standby")
+        return 1
+    for line in await _replication_lines(session, state):
+        out(line)
+    out(
+        "Promote ONLY when the other hub is down or fenced (HUB_ROLE=standby, or stopped). Two "
+        "active hubs would split the network. Changes not yet received above are lost."
+    )
+    if not args.yes:
+        if ask("type 'promote' to make this hub the active hub: ").strip() != "promote":
+            out("nothing changed (confirm on a terminal, or pass --yes)")
+            return 1
+    await session.rollback()
+    ok = (
+        await session.execute(
+            text("SELECT pg_promote(true, :w)"), {"w": max(1, min(int(args.wait), 3600))}
+        )
+    ).scalar()
+    await session.commit()
+    if not ok:
+        out(f"the database did not leave recovery within {args.wait} s; run status, then retry")
+        return 1
+    row = (
+        await session.execute(
+            text(
+                "UPDATE hub_epoch SET epoch = epoch + 1, promoted_at = now() WHERE id = 1 "
+                "RETURNING epoch"
+            )
+        )
+    ).one()
+    await _audit(session, who, "hub.promote", {"epoch": int(row[0])})
+    await session.commit()
+    out(f"promoted: this hub is now the active hub, epoch {row[0]}")
+    out(
+        "Next: run 'feeds rebuild' if the feeds are on, check 'status', and keep the old primary "
+        "fenced until it is rebuilt as the new standby (hub/README.md, Failback)."
+    )
     return 0
 
 

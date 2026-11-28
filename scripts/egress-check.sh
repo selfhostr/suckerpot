@@ -229,6 +229,7 @@ if [ "$direct" -eq 1 ]; then
     [ "$state" = "running" ] && pass "$svc is running" || fail "$svc is running (state: ${state:-none})"
   done
   hub_url=$(env_value NETWORK_HUB_URL)
+  hub_url=${hub_url%%,*} # the primary of a list (M40)
   hub_host=${hub_url#*://}; hub_host=${hub_host%%[/:]*}
   hub_host=${hub_host:-suckerpot-hub.selfhostr.io}
   for svc in vpn collector analyzer; do

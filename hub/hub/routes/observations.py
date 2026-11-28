@@ -9,7 +9,7 @@ from sqlalchemy import func, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError
 from starlette.responses import Response
-from suckerpot_netproto import ProtoError, buckets, models, sign
+from suckerpot_netproto import ProtoError, buckets, enums, models, sign
 
 from .. import consensus
 from ..auth import MAX_BODY_OBSERVATIONS, authenticate, reply
@@ -198,12 +198,15 @@ async def observations(request: Request) -> Response:
             # from the outside (a second batch for the day answers the same way).
             session.add(Batch(node_id=caller.node_id, day=day, batch_id=batch_id, items=len(rows)))
             await session.flush()
-            # A dormant member counts again from its next batch (hub/hub/dormant.py).
-            await session.execute(
-                update(Node)
-                .where(Node.id == caller.node_id)
-                .values(last_batch_day=func.greatest(func.coalesce(Node.last_batch_day, day), day))
-            )
+            # A dormant member counts again from its next batch (hub/hub/dormant.py). M40: the
+            # release the node named in the signed query (``?version=``), when well formed.
+            values: dict[str, Any] = {
+                "last_batch_day": func.greatest(func.coalesce(Node.last_batch_day, day), day)
+            }
+            software = enums.software_version(request.query_params.get(enums.VERSION_PARAM))
+            if software is not None:
+                values["software"] = software
+            await session.execute(update(Node).where(Node.id == caller.node_id).values(**values))
             if not caller.suspended:
                 for i in range(0, len(rows), CHUNK):
                     chunk = [

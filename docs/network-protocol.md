@@ -12,7 +12,7 @@ Every address and name below is a placeholder. The examples use documentation ra
 - JSON, UTF-8, `Content-Type: application/json`. Bodies are compact ASCII JSON (`separators=(",", ":")`, non-ASCII escaped).
 - Request bodies are at most 1 MiB for `POST /v1/observations` and 64 KiB for every other request. Oversize bodies get `too_large` before they are parsed.
 - Every JSON object rejects unknown fields. The nesting depth is at most 6.
-- Client `User-Agent: spn-node/1`. No cookies. Redirects are not followed. Requests go only to the host of the configured hub URL.
+- Client `User-Agent: spn-node/1`. No cookies. Redirects are not followed. Requests go only to the hosts of the configured hub URLs (a primary and an optional standby hub, see [Hub fallback](#hub-fallback-added-in-m40-additive)).
 - Every request body is padded: a `"pad"` field holds spaces so that the body length is a multiple of 4096 bytes. An empty body (a `GET` or a `DELETE`) is not padded.
 
 ## Keys and signatures
@@ -87,7 +87,7 @@ SPN1-RESP
 
 The node checks the signature against the pinned hub key. If the check fails, the node refuses the answer and records `hub_signature`.
 
-During a key rollover the hub also signs the same string with an alternate key and sends it in `X-SPN-Hub-Signature-Alt`. A node pins a set of 1 to 3 public keys and accepts an answer when either header verifies under any pinned key. A node that pins one key and reads only `X-SPN-Hub-Signature` keeps working until the hub swaps the primary key. `hub_key` of `GET /v1/info` is always the primary key, and a node checks that it belongs to its pinned set. See [Hub key set](#hub-key-set).
+During a key rollover the hub also signs the same string with an alternate key and sends it in `X-SPN-Hub-Signature-Alt`. A node pins a set of 1 to 4 public keys (its hub and, with M40, a standby hub) and accepts an answer when either header verifies under any pinned key. A node that pins one key and reads only `X-SPN-Hub-Signature` keeps working until the hub swaps the primary key. `hub_key` of `GET /v1/info` is always the primary key, and a node checks that it belongs to its pinned set. See [Hub key set](#hub-key-set).
 
 The answer is bound to the whole request, not only to its nonce. A man in the middle cannot send its own request to the hub, keep the signed answer and replay it to a victim's nonce, because the answer also names the method, the path and the request signature.
 
@@ -113,6 +113,7 @@ Every error is a status code with the body `{"error": "<code>"}`.
 | `pseudonym_invalid` | 400 | The pseudonym breaks the rules in [Pseudonyms](#pseudonyms) |
 | `pseudonym_taken` | 409 | Another node has the pseudonym. A name held by a node that never sent an accepted batch and made no authenticated request on two days the hub served (no outage, few address-limiter blocks that day) is freed instead. See *Pseudonym release* below |
 | `enrolment_closed` | 503 | The daily enrolment cap is reached. Temporary |
+| `hub_standby` | 503 | The hub is a standby (a read-only replica, or fenced): it serves only `GET /v1/info`, `GET /v1/node` and `GET /v1/network`. Signed. Try the next hub (M40) |
 | `not_verifier` | 403 | The node does not hold the verifier role (`/v1/verify/tasks`, `/v1/verify/results`). Signed |
 | `rate_limited` | 429 | Too many requests. The `Retry-After` header gives seconds |
 | `day_not_closed` | 400 | The batch day has not ended in UTC yet |
@@ -142,13 +143,13 @@ The node records these codes itself. The hub never sends them.
 
 | Method | Path | Signed | Body and answer |
 | --- | --- | --- | --- |
-| GET | `/v1/info` | no | `{protocols, hub_key, pow: {algorithm, difficulty}, limits, thresholds: {min_nodes, min_age_days}, today}` |
+| GET | `/v1/info` | no | `{protocols, hub_key, pow: {algorithm, difficulty}, limits, thresholds: {min_nodes, min_age_days}, today}`. With `?role=1` also `role` and `epoch` (M40) |
 | POST | `/v1/enrol/challenge` | no | `{protocol, node_key}` returns `{challenge, difficulty, expires_in}` |
 | POST | `/v1/enrol` | by the new key | `{protocol, challenge, pow_nonce, pseudonym?, country?, show_country}` returns `{node_id, fingerprint, enrolled_day, eligible_from_day}` |
 | GET | `/v1/node` | yes | returns `{node_id, fingerprint, pseudonym, country, show_country, enrolled_day, eligible_from_day, standing, active_days_14}` |
 | PATCH | `/v1/node` | yes | `{protocol, pseudonym?, country?, show_country?}` returns the node |
 | DELETE | `/v1/node` | yes | returns `{deleted: true}`. Removes the node and everything linked to it |
-| POST | `/v1/observations` | yes | one batch per node and day (see below). Returns `{accepted, rejected, duplicate}` |
+| POST | `/v1/observations[?version=<release>]` | yes | one batch per node and day (see below). Returns `{accepted, rejected, duplicate}`. `version` is optional (M40) |
 | GET | `/v1/targets?since=<cursor>&limit=<1..1000>` | yes | returns `{cursor, targets, reveal, recheck}`. `limit` defaults to 200 |
 | POST | `/v1/reveals` | yes | `{protocol, items: [{kind, value_b, value}]}` (at most 200) returns `{accepted, rejected}` |
 | POST | `/v1/rechecks` | yes | `{protocol, day, items: [{id, state}]}` (at most 500) returns `{accepted}` |
@@ -336,11 +337,42 @@ Bodies are padded, unknown fields are refused, depth is at most 6 and the size c
 
 ### Hub key set
 
-A node pins 1 to 3 hub public keys (`NETWORK_HUB_KEY` takes a comma-separated list). The hub signs with its primary key in `X-SPN-Hub-Signature` and, while it rolls its key over, with the alternate key in `X-SPN-Hub-Signature-Alt`. The roll-over has four phases: one key; both keys sent and a release that pins both; the hub swaps primary and alternate at least 30 days later; the old key is dropped from the release at least 90 days later. A node that still pins only the old key fails closed (`hub_signature`) after the swap. The feed key set works the same way.
+A node pins 1 to 4 hub public keys (`NETWORK_HUB_KEY` takes a comma-separated list; 3 before M40). The hub signs with its primary key in `X-SPN-Hub-Signature` and, while it rolls its key over, with the alternate key in `X-SPN-Hub-Signature-Alt`. The roll-over has four phases: one key; both keys sent and a release that pins both; the hub swaps primary and alternate at least 30 days later; the old key is dropped from the release at least 90 days later. A node that still pins only the old key fails closed (`hub_signature`) after the swap. The feed key set works the same way.
 
 ### Committed defaults
 
-Each release ships `suckerpot_netproto/data/network_defaults.env`, mirrored byte for byte at `config/network-defaults.env`. It holds the hub URL, the hub key set, the feed URL and the feed key set. An explicit value in `.env` wins, and an empty one counts as unset. A value written `<LIKE_THIS>` is a placeholder and means "not configured": the network cannot be joined, and the release workflow refuses to publish a release that still holds one.
+Each release ships `suckerpot_netproto/data/network_defaults.env`, mirrored byte for byte at `config/network-defaults.env`. It holds the hub URL, the hub key set, the feed URL and the feed key set, and since M40 the optional standby hub (`NETWORK_HUB_STANDBY_URL`, `NETWORK_HUB_STANDBY_KEY`, `NETWORK_FEED_STANDBY_URL`, `NETWORK_FEED_STANDBY_KEY`). An explicit value in `.env` wins, and an empty one counts as unset. A value written `<LIKE_THIS>` is a placeholder and means "not configured": the network cannot be joined, and the release workflow refuses to publish a release that still holds one. The standby lines are the exception: a placeholder there only means "no standby", and the release goes out.
+
+## Hub fallback (added in M40, additive)
+
+The protocol string stays `spn/1`. Nothing changes for a node or a hub from before M40. The design is [M40](dev/design/m40.md).
+
+### Several hubs
+
+`NETWORK_HUB_URL` may hold an ordered, comma-separated list of 1 to 3 hub URLs with distinct hosts (primary first, then a standby). `NETWORK_HUB_KEY` is the pinned key set of all of them: any pinned key may sign for any listed hub. `NETWORK_FEED_URL` and `NETWORK_FEED_KEY` (1 to 4 minisign keys) work the same way for the feed sites. With one URL nothing below applies: the node never sends `?role=1`.
+
+### Role and epoch
+
+`GET /v1/info?role=1` (exactly this query) adds two fields to the signed answer:
+
+| Field | Value |
+| --- | --- |
+| `role` | `active`: the hub accepts writes. `standby`: a read-only replica, or a hub its operator fenced |
+| `epoch` | Integer from 1, raised by one on each promotion of a standby. It replicates, so a standby reports the epoch of the primary it follows |
+
+Without the query the answer is unchanged, because a node from before M40 refuses unknown fields. A hub from before M40 ignores the query and answers without the fields; a node reads that as `active`, epoch 0.
+
+A node chooses the first listed hub whose `/v1/info?role=1` answer verifies under the pinned key set, names a pinned `hub_key`, lists `spn/1`, says `active`, and has an epoch at least as high as the highest epoch the node has seen in any verified answer (an active hub with a lower epoch is an old primary that came back without a fence). A failed call (`hub_unreachable`, an unsigned error, `hub_signature`) or a signed `hub_standby` makes the node choose again before its next call. On a later hub, the node probes the earlier ones after 10 minutes, then with a doubling wait up to 2 hours, and goes back only to a hub that is active with an epoch at least the current one. A failed call is never resent to another hub; idempotent batches (`batch_id`) make the next cycle safe.
+
+### A standby hub
+
+- Signed requests are checked as usual (size, headers, timestamp, signature, known key), but no nonce is stored. `GET /v1/node` and `GET /v1/network` are answered; every other signed request gets a signed `hub_standby`. A key the standby does not know also gets `hub_standby`, never `unknown_node`.
+- `POST /v1/enrol/challenge` and `POST /v1/enrol` get `hub_standby`, signed when the request carries a nonce.
+- After a promotion, a signed request whose `X-SPN-Timestamp` is earlier than the promotion is refused with `stale_timestamp` (the replica may lack the old primary's last nonces). The node signs a new request.
+
+### Node version
+
+A node may add `?version=<release>` to `POST /v1/observations`, for example `/v1/observations?version=0.16.0`. The value matches `^v?\d{1,4}\.\d{1,4}\.\d{1,4}(-[0-9A-Za-z][0-9A-Za-z.]{0,23})?$`; a node sends nothing for any other build. The query is part of the canonical request string, so it is signed. A hub stores the value (without a leading `v`) with the node and ignores a malformed one; a hub from before M40 ignores the query.
 
 ## Golden test vectors
 

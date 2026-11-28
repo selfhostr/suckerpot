@@ -14,7 +14,8 @@ name: Release
 # hash, release time, the SHA-256 of the node bundle) is attached to the GitHub release, with the
 # node bundle itself (scripts/make-bundle.sh) and scripts/get.sh, which installs a node from it.
 # The automatic updater trusts only that manifest.
-# A release is REFUSED while config/network-defaults.env still holds a <PLACEHOLDER> key, and
+# A release is REFUSED while config/network-defaults.env still holds a <PLACEHOLDER> key (the
+# optional NETWORK_*_STANDBY_* lines excepted), and
 # while the tagged commit is not on main (scripts/check-release-ref.sh, the first job).
 # Every job that can write to the registry, sign or publish runs in the GitHub environment
 # "release": configure required reviewers and a tag deployment rule there (docs/updates.md).
@@ -86,7 +87,9 @@ jobs:
           file=config/network-defaults.env
           packaged=netproto/suckerpot_netproto/data/network_defaults.env
           test -f "$file"
-          if grep -q '<HUB_PUBLIC_KEY>\|<FEED_PUBLIC_KEY>' "$file" || grep -Eq '^[A-Z_]+=<[A-Z_]+>' "$file"; then
+          # The optional standby lines (M40, NETWORK_*_STANDBY_*) may keep a placeholder.
+          required=$(grep -Ev '^NETWORK_(HUB|FEED)_STANDBY_(URL|KEY)=' "$file")
+          if printf '%s\n' "$required" | grep -q '<HUB_PUBLIC_KEY>\|<FEED_PUBLIC_KEY>' || printf '%s\n' "$required" | grep -Eq '^[A-Z_]+=<[A-Z_]+>'; then
             if [ "$EVENT" = push ]; then
               echo "config/network-defaults.env still holds a placeholder key: refusing to release." >&2
               exit 1

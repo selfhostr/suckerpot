@@ -80,6 +80,8 @@ The hub sees what a batch contains, and the requests that carry it. It does not 
 - your name, mailbox, payment or account (there is none);
 - your domain or host name (every item is checked for them before it leaves).
 
+With each daily batch the hub also learns which SuckerPot release your node runs (for example `0.16.0`; nothing for a source build). The operators use it to see how the network upgrades.
+
 If you choose a pseudonym, the hub sees it. If you choose a country, the hub sees that too (`--hide` sends it without showing it to other nodes). Nothing chooses a country for you; the optional country check runs on your machine only (see [the country check](#the-country-check)).
 
 The address your request comes from is not hidden by the protocol, see [What the hub can and cannot learn](#what-the-hub-can-and-cannot-learn).
@@ -239,7 +241,7 @@ A verifier is a node that has a VPN and the collector, and that the hub operator
 
 Before you start, make sure these hold:
 
-- `NETWORK_HUB_URL` and `NETWORK_HUB_KEY` are set in `.env`. Each release ships the public hub address and key in `config/network-defaults.env`, so you do not need to set them. A value in `.env` always wins.
+- `NETWORK_HUB_URL` and `NETWORK_HUB_KEY` are set in `.env`. Each release ships the public hub address and key in `config/network-defaults.env` (and, once it exists, the standby hub's, see [When the hub is down](#when-the-hub-is-down)), so you do not need to set them. A value in `.env` always wins.
 - `SETTINGS_ENCRYPTION_KEY` is set. The node key is stored encrypted, and without this key the network refuses to store it.
 - Your own address is confirmed in Settings, Reporting.
 
@@ -283,6 +285,22 @@ The check never asks an outside service where this machine is, and never sends t
 - **The address** it looks up is read from this machine's own network interfaces (`ip addr`), or is the one you gave (`SELF_ADDRESS`, `--self-address`). A machine behind a home router, and most cloud servers (Oracle Cloud, AWS, Google Cloud put the public address on a NAT in front of the VM), have no public address on their interfaces; only an outside service could tell it, so the check says it cannot tell and stops there. Give the address with `--self-address ADDR` or `SELF_ADDRESS` in `.env`. On AWS, Google Cloud and Azure, `SUCKERPOT_GEO_METADATA=1` lets the check ask the cloud's own metadata service at the link-local address `169.254.169.254` (inside the provider's network, 2 seconds at most); it is off by default, and Oracle Cloud's metadata service does not give the public address.
 - **The database** must already be on this machine. In this order: DB-IP's country list in `.suckerpot-state/geoip/` (or a file you name with `SUCKERPOT_GEOIP_CSV`); the GeoIP files ingest keeps in its `geoip-data` volume (full installs and VPN nodes download them through the VPN for enrichment), read inside the running ingest container; a system database (`/usr/share/GeoIP`, `/var/lib/GeoIP`, for example from `geoipupdate`) read with `mmdblookup`.
 - **Without a database** a direct participant node has none: its only route out is to the hub. On a terminal the check then offers, and only asks, to download [DB-IP's free country list](https://db-ip.com/db/download/ip-to-country-lite) (CC BY 4.0, about 5 MB): one HTTPS request to `download.db-ip.com` from this machine's own address, on the host, outside the stack. DB-IP then sees that this address downloaded its public list, nothing more; the lookup itself runs on this machine. The default answer is no. Without a terminal it never downloads, unless you pass `--country-check download`; `--country-check off` skips the check.
+
+## When the hub is down
+
+The project runs the hub, and a second operator can run a **standby hub** on another host. The standby keeps a live, read-only copy of the hub's database and does nothing else. If the hub is gone for good or for a long time, one of the operators promotes the standby by hand; it then works exactly like the hub. There are never two active hubs at the same time. The design is [M40](dev/design/m40.md); the operators' runbook is in `hub/README.md`.
+
+What this means for your node:
+
+- `NETWORK_HUB_URL` may list the hubs in order (`https://hub.example.org,https://hub-standby.example.org`), and `NETWORK_HUB_KEY` holds the public keys of both. Releases ship both (the standby's once it exists), so you set nothing. Your node checks every answer against those keys, whichever hub sends it.
+- Your node talks to the first hub that proves, with its key, that it is the active one. While the hub is down and the standby is not promoted yet, your node waits and retries, as before (`hub_unreachable`). It never sends a batch to a standby.
+- After a promotion your node moves within one cycle (about 15 minutes) and keeps everything: the standby has the same membership, name and history. It goes back to the first hub when that one is active again, after a waiting time that grows if the hub goes up and down.
+- The feed lists work the same way: your node takes them from the first feed site that serves a valid, signed, not older copy.
+- A participant without a VPN needs the standby's host names in its `hubproxy` allow-list; an update adds them.
+
+```{note}
+**The standby operator holds a full copy of the hub's data**: node keys, pseudonyms, countries, enrolment days, 14 days of observations per node, report texts. The same rules apply as to the hub (no client address stored or logged, see `hub/README.md`). It also means that a seizure of either host gives away what a seizure of the hub would.
+```
 
 ## How to leave
 
@@ -376,7 +394,8 @@ The hub is run by the project maintainers and is reached through a Cloudflare tu
 | --- | --- |
 | Cloudflare | The source address of every request, the hub host name, and the size and timing of requests. Cloudflare ends the TLS connection, so it can also read the content of the requests. The signatures protect them from change, not from being read. |
 | The hub's reverse proxy and the hub operator | The same source address, in the proxy's logs if logging is on. The hub application itself keeps no client address in its code or tables. |
-| The hub operator, from stored data | Per node: public key, pseudonym, country (if shown), enrolment day, last active day, reputation, standing. For 14 days, the addresses, services and activity each node submitted, by day. |
+| The hub operator, from stored data | Per node: public key, pseudonym, country (if shown), enrolment day, last active day, SuckerPot release, reputation, standing. For 14 days, the addresses, services and activity each node submitted, by day. |
+| The standby hub's operator | The same stored data, as a live copy (see [When the hub is down](#when-the-hub-is-down)). The standby serves nodes only after a promotion; its reverse proxy then sees the same request addresses |
 
 Without a VPN, the source address is the node's own public address. With a VPN it is the VPN exit address. In both cases it is visible to Cloudflare and to the hub's proxy, so it cannot be called hidden.
 
@@ -387,6 +406,8 @@ A hub operator can also link a node key to its sensors without any log. The oper
 A hub operator who turns on logging could also link a VPN exit or a home address to a pseudonym. The design accepts these risks for version 1.
 
 ### What a hub compromise or seizure gives away
+
+With a standby hub there are two hosts that hold all of this, and either one is enough.
 
 - The node public keys, pseudonyms and enrolment days of all nodes.
 - Fourteen days of observations by node, at the day level.

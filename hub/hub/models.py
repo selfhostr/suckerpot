@@ -59,6 +59,8 @@ class Node(Base):
     # Day of the newest accepted batch (h0013): tells a dormant member apart after the 14 days
     # of batch markers. Day granularity, like last_active_day.
     last_batch_day: Mapped[date | None] = mapped_column(Date)
+    # SuckerPot release sent with the last accepted batch (h0014, M40), normalised; None if never.
+    software: Mapped[str | None] = mapped_column(Text)
 
 
 class EnrolChallenge(Base):

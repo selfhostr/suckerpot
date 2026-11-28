@@ -2,8 +2,9 @@
 
 * The only HTTP client is ``ingest.egress.make_client`` (VPN proxy, gate checked per request);
   a closed gate raises ``EgressClosed`` before any byte is written.
-* The URL is ``NETWORK_HUB_URL`` plus a ``/v1`` path built here: HTTPS, no redirects, never any
-  other host.
+* The URL is a hub of ``NETWORK_HUB_URL`` plus a ``/v1`` path built here: HTTPS, no redirects,
+  never any other host. With a primary and a standby hub (M40) ``HubRouter`` picks the base URL;
+  every answer of every hub is checked against the same pinned key set.
 * Bodies are padded to a multiple of 4096 bytes and signed with the node key; every answer must
   carry the hub's signature over this request's nonce, or it is thrown away unread
   (``ProtoError('hub_signature')``).
@@ -19,14 +20,24 @@ from typing import Any, Final
 from urllib.parse import quote, urlsplit
 
 import httpx
-from suckerpot_netproto import ERROR_STATUS, parse_response, sign
+from suckerpot_netproto import ERROR_STATUS, ProtoError, parse_response, sign
 from suckerpot_netproto import models as wire
-from suckerpot_netproto.enums import API_PREFIX, PROTOCOL, USER_AGENT
+from suckerpot_netproto.enums import (
+    API_PREFIX,
+    INFO_ROLE_QUERY,
+    PROTOCOL,
+    USER_AGENT,
+    VERSION_PARAM,
+)
 
 from ingest.egress import EgressClosed, EgressGate, gate_open, make_client
 
 from .config import NetworkSettings
 from .identity import Identity
+from .router import HubRouter, HubView, NoActiveHub, shared_router
+
+# Signed answers after which the router chooses the hub again (M40): the hub is a standby.
+FAILOVER_CODES: Final = frozenset({"hub_standby"})
 
 TIMEOUT: Final = httpx.Timeout(30.0, connect=10.0)
 MAX_RESPONSE: Final = 2 * 1024 * 1024
@@ -62,10 +73,12 @@ class HubClient:
         gate: EgressGate | None = None,
         client: httpx.AsyncClient | None = None,
         clock: Callable[[], float] = time.time,
+        router: HubRouter | None = None,
     ) -> None:
         if not settings.hub_configured:
             raise ValueError("no hub configured")
         self.settings = settings
+        self.router = router or shared_router(settings.hub_urls)
         self.identity = identity
         self._gate = gate
         self._client = client
@@ -76,20 +89,26 @@ class HubClient:
 
     # -- plumbing ---------------------------------------------------------------------------
 
-    def _url(self, target: str) -> str:
-        url = self.settings.hub_url + target
+    def _url(self, base: str, target: str) -> str:
+        if base not in self.router.urls:
+            raise ValueError("refusing a URL outside the configured hub")
+        url = base + target
         parts = urlsplit(url)
-        if parts.scheme != "https" or parts.hostname != self.settings.hub_host:
+        if (
+            parts.scheme != "https"
+            or parts.hostname != urlsplit(base).hostname
+            or not self.router.host_allowed(parts.hostname)
+        ):
             raise ValueError("refusing a URL outside the configured hub")
         if not target.startswith(API_PREFIX + "/"):
             raise ValueError("refusing a path outside the protocol")
         return url
 
     async def _send(
-        self, method: str, target: str, body: bytes, headers: dict[str, str]
+        self, base: str, method: str, target: str, body: bytes, headers: dict[str, str]
     ) -> tuple[int, bytes, Mapping[str, str]]:
-        url = self._url(target)
-        if not gate_open(self._gate, host=self.settings.hub_host):
+        url = self._url(base, target)
+        if not gate_open(self._gate, host=urlsplit(base).hostname):
             raise EgressClosed("egress_closed")
         owned = self._client is None
         client = self._client or make_client(
@@ -120,6 +139,50 @@ class HubClient:
         *,
         signed: bool = True,
         identity: Identity | None = None,
+        base: str | None = None,
+    ) -> Any:
+        if base is not None:  # a probe of one given hub: never moves the router
+            return await self._exchange(base, method, target, payload, model, signed, identity)
+        try:
+            chosen = await self.router.base(self._probe)
+        except NoActiveHub:
+            raise HubUnavailable("no_active_hub") from None
+        try:
+            return await self._exchange(chosen, method, target, payload, model, signed, identity)
+        except HubNoVerify:
+            raise
+        except HubError as exc:
+            if exc.code in FAILOVER_CODES:
+                self.router.mark_failed(chosen)
+            raise
+        except HubUnavailable, ProtoError:
+            # Unreachable, an unsigned error or a bad signature: choose again next time.
+            self.router.mark_failed(chosen)
+            raise
+
+    async def _probe(self, base: str) -> HubView | None:
+        """``GET /v1/info?role=1`` of one hub (M40). None unless the answer is signed by a pinned
+        key, names a pinned ``hub_key`` and speaks ``spn/1``. A hub from before M40 answers
+        without ``role``: active, epoch 0."""
+        info: wire.InfoResponse = await self._call(
+            "GET", f"{API_PREFIX}/info?{INFO_ROLE_QUERY}", None, wire.InfoResponse,
+            signed=False, base=base,
+        )  # fmt: skip
+        if PROTOCOL not in info.protocols or not sign.key_in_set(
+            self.settings.hub_keys, info.hub_key
+        ):
+            return None
+        return HubView(active=(info.role or "active") == "active", epoch=info.epoch or 0)
+
+    async def _exchange(
+        self,
+        base: str,
+        method: str,
+        target: str,
+        payload: Mapping[str, Any] | None,
+        model: type[Any] | None,
+        signed: bool,
+        identity: Identity | None,
     ) -> Any:
         who = identity or self.identity
         body = sign.pad_body(payload) if payload is not None else b""
@@ -139,7 +202,7 @@ class HubClient:
         else:
             nonce = sign.new_nonce()
             headers[sign.H_NONCE] = nonce
-        status, raw, resp_headers = await self._send(method, target, body, headers)
+        status, raw, resp_headers = await self._send(base, method, target, body, headers)
         if (
             status == 404
             and target.startswith(f"{API_PREFIX}/verify/")
@@ -251,8 +314,12 @@ class HubClient:
         return await self._call("DELETE", f"{API_PREFIX}/node", None, wire.Deleted)  # type: ignore[no-any-return]
 
     async def observations(self, batch: Mapping[str, Any]) -> wire.BatchAccepted:
+        # M40: the release of this install rides in the signed path; older hubs ignore it.
+        target = f"{API_PREFIX}/observations"
+        if self.settings.version:
+            target += f"?{VERSION_PARAM}={quote(self.settings.version, safe='')}"
         return await self._call(  # type: ignore[no-any-return]
-            "POST", f"{API_PREFIX}/observations", batch, wire.BatchAccepted
+            "POST", target, batch, wire.BatchAccepted
         )
 
     async def targets(self, cursor: str | None, limit: int = 1000) -> wire.TargetsResponse:

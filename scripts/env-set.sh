@@ -56,6 +56,18 @@ hub_url_ok() {
   return 0
 }
 
+# An ordered list of 1 to 3 hub URLs (primary, standby; M40), each one hub_url_ok.
+hub_url_list_ok() {
+  local list=$1 n=0 item
+  [[ $list == *,,* || $list == ,* || $list == *, ]] && return 1
+  IFS=, read -r -a _items <<< "$list"
+  for item in "${_items[@]}"; do
+    hub_url_ok "$item" || return 1
+    n=$((n + 1))
+  done
+  [ "$n" -ge 1 ] && [ "$n" -le 3 ]
+}
+
 cmd=${1:-}
 [ $# -gt 0 ] && shift
 
@@ -116,8 +128,8 @@ case $cmd in
         *_HOST_PORT | DASHBOARD_PORT)
           [[ $value =~ ^[0-9]{1,5}$ ]] && [ "$value" -ge 1 ] && [ "$value" -le 65535 ] || die "$key must be a port number"
           ;;
-        NETWORK_HUB_URL) [ -z "$value" ] || hub_url_ok "$value" || die "NETWORK_HUB_URL must be https://<public DNS name>[:port] (no IP address, no local name)" ;;
-        NETWORK_HUB_KEY) [ -z "$value" ] || [[ $value =~ ^[A-Za-z0-9_-]{43}$ ]] || die "NETWORK_HUB_KEY must be 43 base64url characters" ;;
+        NETWORK_HUB_URL) [ -z "$value" ] || hub_url_list_ok "$value" || die "NETWORK_HUB_URL must be https://<public DNS name>[:port], or a comma-separated list of 1 to 3 (primary first; no IP address, no local name)" ;;
+        NETWORK_HUB_KEY) [ -z "$value" ] || [[ $value =~ ^[A-Za-z0-9_-]{43}(,[A-Za-z0-9_-]{43}){0,3}$ ]] || die "NETWORK_HUB_KEY must be 1 to 4 comma-separated keys of 43 base64url characters" ;;
       esac
       keys+=("$key")
       values+=("$value")

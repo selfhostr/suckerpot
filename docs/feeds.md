@@ -335,6 +335,8 @@ Every file is signed with minisign. The signature proves that the file came from
 
 The public key is printed in `README.txt` on the feed site. It starts with `RW`. Compare it with the key in the project documentation. If the two differ, do not use the feed, and report it.
 
+If the network's standby hub has taken over (see [When the hub is down](network.md#when-the-hub-is-down)), its feed site serves the same lists signed with **its own** key, which the project documentation and each release (`NETWORK_FEED_STANDBY_KEY` in `config/network-defaults.env`) also publish. Check a file against the key of the site you downloaded it from.
+
 The key is a single line, for example:
 
 ```

@@ -37,6 +37,7 @@ from suckerpot_netproto.feeds import traps as tb
 
 from .config import Settings
 from .feeds.publish import gz
+from .standby import read_role
 
 log = logging.getLogger("hub.trap_relay")
 
@@ -301,7 +302,9 @@ async def run_forever(
         while True:
             try:
                 async with sessionmaker() as session:
-                    await relay_once(session, s, clock(), http)
+                    # M40: a standby hub relays nothing (it writes no file and no row).
+                    if not (await read_role(session, s)).standby:
+                        await relay_once(session, s, clock(), http)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:

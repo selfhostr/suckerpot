@@ -311,6 +311,10 @@ class InfoResponse(ProtoModel):
     limits: Limits
     thresholds: Thresholds
     today: Day
+    # M40, only in the answer to ``GET /v1/info?role=1`` (older nodes refuse unknown fields, so
+    # the plain answer never carries them). Absent: a hub from before M40, read as active, 0.
+    role: Literal["active", "standby"] | None = None
+    epoch: int | None = Field(default=None, ge=0, le=2**31 - 1)
 
 
 # --- observation batch ---

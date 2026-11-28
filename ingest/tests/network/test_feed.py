@@ -58,7 +58,8 @@ LISTS: dict[str, list[dict[str, Any]]] = {
 class Site:
     """Serves one signed generation of the feed and records every request."""
 
-    def __init__(self) -> None:
+    def __init__(self, secret: minisign.SecretKey = SECRET) -> None:
+        self.secret = secret  # M40: a standby site signs with its own key
         self.requests: list[httpx.Request] = []
         self.files: dict[str, bytes] = {}
         self.etag = '"e1"'
@@ -84,19 +85,19 @@ class Site:
             for name in (f"{lid}.json",):
                 files[name] = rendered.files[name]
                 files[f"{name}.minisig"] = minisign.sign_feed_file(
-                    rendered.files[name], name, serial, SECRET, timestamp=1
+                    rendered.files[name], name, serial, self.secret, timestamp=1
                 ).encode()
         index = build_index(
             serial=serial,
             generated_at=gen,
             valid_until=until,
-            key_id=PUBLIC.key_id_hex,
+            key_id=self.secret.public.key_id_hex,
             lists=refs,
         )
         data = render_index(index)
         files["index.json"] = data
         files["index.json.minisig"] = minisign.sign_feed_file(
-            data, "index.json", serial, SECRET, timestamp=1
+            data, "index.json", serial, self.secret, timestamp=1
         ).encode()
         if tamper:
             files[tamper] = files[tamper] + b" "
@@ -517,3 +518,90 @@ def test_the_feed_host_is_the_host_of_the_gate_scope(monkeypatch: pytest.MonkeyP
     ):
         scope = egress_settings({**env, "EGRESS_MODE": "direct"}).scope_hosts
         assert FeedSettings.from_env(env).host in scope
+
+
+# -- M40: a primary and a standby feed site ------------------------------------------------------
+
+STANDBY_BASE = "https://feeds2.example.org/v1"
+STANDBY_SECRET = minisign.SecretKey(bytes(range(96, 128)), bytes(range(9, 17)))
+
+
+def two_sites() -> tuple[Site, Site, MemoryFeedStore, FeedWorker]:
+    primary, standby, store = Site(), Site(STANDBY_SECRET), MemoryFeedStore()
+
+    def route(request: httpx.Request) -> httpx.Response:
+        return (primary if request.url.host == "feeds.example.org" else standby).handler(request)
+
+    settings = FeedSettings.from_env(
+        {
+            "NETWORK_FEED_URL": f"{BASE},{STANDBY_BASE}",
+            "NETWORK_FEED_KEY": f"{PUBLIC.encoded},{STANDBY_SECRET.public.encoded}",
+        }
+    )
+    w = FeedWorker(
+        FeatureSettings(network_feed_enabled=True),
+        settings,
+        store,
+        gate=FakeGate(),  # type: ignore[arg-type]
+        client=httpx.AsyncClient(transport=httpx.MockTransport(route)),
+        clock=lambda: NOW,
+        allow_documentation=True,
+    )
+    return primary, standby, store, w
+
+
+async def test_the_primary_site_is_used_while_it_verifies() -> None:
+    _primary, standby, store, w = two_sites()
+    await w.run_once()
+    assert w.state == "ok" and store.st and store.st.key_id == PUBLIC.key_id_hex
+    assert standby.requests == []
+
+
+async def test_the_standby_site_takes_over_and_the_primary_comes_back() -> None:
+    primary, standby, store, w = two_sites()
+    primary.publish(5)
+    await w.run_once()
+    # The primary hub is gone; the promoted standby continues the serial with its own key.
+    primary.override["index.json"] = lambda r: httpx.Response(502)
+    standby.publish(6)
+    await w.run_once()
+    assert w.state == "ok" and store.st and store.st.serial == 6
+    assert store.st.key_id == STANDBY_SECRET.public.key_id_hex
+    # Back on the primary (a failback continues the serial again).
+    primary.override.clear()
+    primary.publish(7)
+    await w.run_once()
+    assert store.st.serial == 7 and store.st.key_id == PUBLIC.key_id_hex
+
+
+async def test_a_stale_copy_on_the_other_site_cannot_roll_the_lists_back() -> None:
+    primary, standby, store, w = two_sites()
+    standby.publish(9)
+    primary.override["index.json"] = lambda r: httpx.Response(502)
+    await w.run_once()
+    assert store.st and store.st.serial == 9
+    # The old primary comes back with an older, still valid generation: refused as a rollback,
+    # and the standby (still serving 9) keeps the data.
+    primary.override.clear()
+    primary.publish(8)
+    await w.run_once()
+    assert store.st.serial == 9 and w.state == "ok"
+    standby.override["index.json"] = lambda r: httpx.Response(502)
+    await w.run_once()
+    assert w.state == "error" and w.reason == "feed_rollback"  # the primary's reason is shown
+    assert store.st.serial == 9
+
+
+def test_feed_settings_take_a_list() -> None:
+    s = FeedSettings.from_env(
+        {
+            "NETWORK_FEED_URL": f"{BASE}/,{STANDBY_BASE}",
+            "NETWORK_FEED_KEY": f"{PUBLIC.encoded},{STANDBY_SECRET.public.encoded}",
+        }
+    )
+    assert s.url == BASE and s.all_urls == (BASE, STANDBY_BASE) and len(s.keys) == 2
+    assert [site.url for site in s.sites()] == [BASE, STANDBY_BASE]
+    with pytest.raises(ValueError):
+        FeedSettings.from_env(
+            {"NETWORK_FEED_URL": f"{BASE},{BASE}", "NETWORK_FEED_KEY": PUBLIC.encoded}
+        )

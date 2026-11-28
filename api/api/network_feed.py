@@ -76,8 +76,9 @@ def feed_enabled() -> bool:
 
 
 def public_base_url() -> str | None:
-    """``NETWORK_FEED_URL`` without a trailing slash; only an https address counts."""
-    url = defaults.effective(os.environ, "NETWORK_FEED_URL").rstrip("/")
+    """``NETWORK_FEED_URL`` without a trailing slash; only an https address counts. With a list
+    (a primary and a standby feed site, M40) the primary."""
+    url = defaults.first_url(defaults.effective(os.environ, "NETWORK_FEED_URL")).rstrip("/")
     if not url or len(url) > MAX_URL or not url.startswith("https://") or not url.isprintable():
         return None
     return url if " " not in url else None

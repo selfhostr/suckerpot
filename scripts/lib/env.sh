@@ -558,20 +558,45 @@ url_host() {
   printf '%s' "${h%%:*}"
 }
 
-# Prints the HUBPROXY_ALLOW value: the hub host, plus the feed host when $1 is 1. The hub and feed
-# URLs come from .env when set there, else from the shipped defaults.
-hubproxy_allow() {
-  local hub feed out
-  hub=$(env_get NETWORK_HUB_URL "$(network_default NETWORK_HUB_URL)")
-  feed=$(env_get NETWORK_FEED_URL "$(network_default NETWORK_FEED_URL)")
-  hub=$(url_host "$hub")
-  [ -n "$hub" ] || return 1
-  out="$hub:443"
-  if [ "${1:-0}" = 1 ]; then
-    feed=$(url_host "$feed")
-    [ -n "$feed" ] || return 1
-    out="$out,$feed:443"
+# Prints the first item of a comma-separated list (the primary hub of NETWORK_HUB_URL, M40).
+first_item() {
+  printf '%s' "${1%%,*}"
+}
+
+# Prints the URL list of NAME (NETWORK_HUB_URL or NETWORK_FEED_URL), comma-separated: the .env
+# value when set there (it may list a standby itself), else the shipped default followed by the
+# shipped standby (M40) when both its URL and its key are real values, not placeholders.
+network_urls() {
+  local name=$1 urls standby skey
+  urls=$(env_get "$name" "")
+  if [ -z "$urls" ]; then
+    urls=$(network_default "$name")
+    standby=$(network_default "${name%_URL}_STANDBY_URL")
+    skey=$(network_default "${name%_URL}_STANDBY_KEY")
+    case "$standby$skey" in *"<"* | *">"*) standby="" ;; esac
+    [ -z "$standby" ] || [ -z "$skey" ] || urls="$urls,$standby"
   fi
+  printf '%s' "$urls"
+}
+
+# Prints the HUBPROXY_ALLOW value: the hub hosts, plus the feed hosts when $1 is 1. The hub and
+# feed URLs come from .env when set there, else from the shipped defaults (standby included).
+hubproxy_allow() {
+  local out="" url host kind
+  for kind in NETWORK_HUB_URL NETWORK_FEED_URL; do
+    [ "$kind" = NETWORK_HUB_URL ] || [ "${1:-0}" = 1 ] || continue
+    local found=0
+    local -a _urls
+    IFS=, read -r -a _urls <<< "$(network_urls "$kind")"
+    for url in "${_urls[@]}"; do
+      host=$(url_host "$url")
+      [ -n "$host" ] || continue
+      found=1
+      case ",$out," in *",$host:443,"*) continue ;; esac
+      out="${out:+$out,}$host:443"
+    done
+    [ "$found" = 1 ] || return 1
+  done
   printf '%s' "$out"
 }
 

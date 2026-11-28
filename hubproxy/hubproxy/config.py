@@ -7,7 +7,8 @@ import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 
-MAX_ALLOW = 2
+# The hub and feed hosts of a primary and a standby hub (M40).
+MAX_ALLOW = 4
 MIN_PASSWORD_LEN = 16
 HTTPS_PORT = 443
 

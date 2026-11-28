@@ -178,18 +178,19 @@ async def test_the_info_key_must_be_in_the_pinned_set() -> None:
     assert store.m.state in ("error", "enrolling") and not hub.enrolled
 
 
-def test_more_than_three_pinned_keys_are_refused() -> None:
+def test_more_than_four_pinned_keys_are_refused() -> None:
+    """Four: the primary hub and a standby hub, each with a rollover key (M40)."""
     from ingest.network.config import NetworkSettings
 
-    keys = [sign.node_key(sign.public_key_of(bytes([i] * 32))) for i in range(1, 5)]
+    keys = [sign.node_key(sign.public_key_of(bytes([i] * 32))) for i in range(1, 6)]
     with pytest.raises(ValueError):
         NetworkSettings.from_env(
             {"NETWORK_HUB_URL": "https://hub.example.org", "NETWORK_HUB_KEY": ",".join(keys)}
         )
     ok = NetworkSettings.from_env(
-        {"NETWORK_HUB_URL": "https://hub.example.org", "NETWORK_HUB_KEY": ",".join(keys[:3])}
+        {"NETWORK_HUB_URL": "https://hub.example.org", "NETWORK_HUB_KEY": ",".join(keys[:4])}
     )
-    assert ok.hub_keys == tuple(keys[:3])
+    assert ok.hub_keys == tuple(keys[:4])
 
 
 # -- N18: the verifier role ------------------------------------------------------------------------

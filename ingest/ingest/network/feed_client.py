@@ -6,11 +6,16 @@
   cookie, ``Accept-Encoding: identity``. The only identifying header is the generic
   ``User-Agent: spn-feed/1``. Nothing about this node is sent.
 * Every answer is read through a byte cap and an overall deadline.
+
+M40: ``NETWORK_FEED_URL`` may list the primary and a standby feed site, and ``NETWORK_FEED_KEY``
+holds the pinned key set of both. A ``FeedClient`` talks to one base URL; the workers try the
+listed sites in order (``FeedSettings.sites``).
 """
 
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import os
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -19,7 +24,7 @@ from urllib.parse import urlsplit
 
 import httpx
 from suckerpot_netproto import defaults
-from suckerpot_netproto.feeds import LIST_IDS, minisign
+from suckerpot_netproto.feeds import LIST_IDS
 
 from ingest.egress import EgressClosed, EgressGate, gate_open, make_client
 
@@ -56,10 +61,24 @@ class FeedSettings:
     key: str = ""
     interval_s: int = 3600
     lists: tuple[str, ...] = DEFAULT_LISTS
+    urls: tuple[str, ...] = ()  # M40: every feed site in order; empty means just ``url``
 
     @property
     def configured(self) -> bool:
         return bool(self.url and self.key)
+
+    @property
+    def all_urls(self) -> tuple[str, ...]:
+        return self.urls or ((self.url,) if self.url else ())
+
+    @property
+    def keys(self) -> tuple[str, ...]:
+        """The pinned feed key set (one key, or the keys of the primary and the standby site)."""
+        return defaults.check_feed_keys(self.key) if self.key else ()
+
+    def sites(self) -> tuple[FeedSettings, ...]:
+        """One settings copy per listed site, primary first (each with a single base URL)."""
+        return tuple(dataclasses.replace(self, url=u, urls=(u,)) for u in self.all_urls)
 
     @property
     def host(self) -> str:
@@ -88,23 +107,40 @@ class FeedSettings:
                 lists.append(item)
         if not lists:
             raise ValueError("NETWORK_FEED_LISTS must name at least one list")
-        settings = cls(
-            url=url,
+        if bool(url) != bool(key):
+            raise ValueError("NETWORK_FEED_URL and NETWORK_FEED_KEY must be set together")
+        urls = parse_feed_urls(url) if url else ()
+        if key:
+            defaults.check_feed_keys(key)  # DefaultsError and FeedError are ValueErrors
+        return cls(
+            url=urls[0] if urls else "",
             key=key,
             interval_s=interval,
             lists=tuple(lists),
+            urls=urls,
         )
-        if bool(url) != bool(key):
-            raise ValueError("NETWORK_FEED_URL and NETWORK_FEED_KEY must be set together")
-        if url:
-            parts = urlsplit(url)
-            if parts.scheme != "https" or not parts.hostname or parts.query or parts.fragment:
-                raise ValueError("NETWORK_FEED_URL must be an https URL without a query")
-            if parts.username or parts.password:
-                raise ValueError("NETWORK_FEED_URL must not hold credentials")
-            check_hub_host(parts.hostname)
-            minisign.parse_public_key(key)  # FeedError is a ValueError
-        return settings
+
+
+def check_feed_url(url: str) -> str:
+    url = url.strip().rstrip("/")
+    parts = urlsplit(url)
+    if parts.scheme != "https" or not parts.hostname or parts.query or parts.fragment:
+        raise ValueError("NETWORK_FEED_URL must be an https URL without a query")
+    if parts.username or parts.password:
+        raise ValueError("NETWORK_FEED_URL must not hold credentials")
+    check_hub_host(parts.hostname)
+    return url
+
+
+def parse_feed_urls(value: str) -> tuple[str, ...]:
+    """An ordered list of 1 to 3 feed site URLs with distinct hosts (M40)."""
+    urls = tuple(check_feed_url(u) for u in value.split(","))
+    if not 1 <= len(urls) <= defaults.MAX_URLS:
+        raise ValueError(f"NETWORK_FEED_URL may list 1 to {defaults.MAX_URLS} sites")
+    hosts = [(urlsplit(u).hostname or "").lower() for u in urls]
+    if len(set(hosts)) != len(hosts):
+        raise ValueError("NETWORK_FEED_URL lists the same site twice")
+    return urls
 
 
 @dataclass(frozen=True, slots=True)

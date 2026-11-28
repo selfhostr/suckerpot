@@ -45,6 +45,7 @@ from .builder import BatchBuilder, TermsSource, batch_counts
 from .client import HubClient, HubError, HubNoVerify, HubUnavailable
 from .config import NetworkSettings
 from .powproc import solve_low_priority
+from .router import shared_router
 from .store import Membership, Store
 from .verifier import Verifier, VerifyStore
 
@@ -162,8 +163,17 @@ class NetworkWorker(FeatureWorker):
                 "last_contact": _iso(self.last_contact),
                 "error_code": self.error_code,
                 "error_since": _iso(self.error_since),
+                # M40: which listed hub the node uses (1 is the primary), and how many it knows.
+                "hub_in_use": self._hub_in_use(),
+                "hubs": len(self.network.hub_urls),
             }
         }
+
+    def _hub_in_use(self) -> int | None:
+        if not self.network.hub_configured:
+            return None
+        router = shared_router(self.network.hub_urls)
+        return None if router.current is None else router.current + 1
 
     # -- loop -------------------------------------------------------------------------------
 

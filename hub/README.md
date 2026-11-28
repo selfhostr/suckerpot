@@ -99,7 +99,7 @@ Three database roles keep the parts apart. `hub_api` can write nodes, nonces, ch
 
 ### Upgrades
 
-Pull the new code, then run `docker compose up -d --build` from `hub/`. Migrations run again on their own. The worker runs one copy only. Keep it that way.
+Pull the new code, then run `docker compose up -d --build` from `hub/`. Migrations run again on their own. The worker runs one copy only. Keep it that way. With a [standby hub](#standby-hub), upgrade the primary first (its migrations reach the standby by replication), then the standby.
 
 ## Behind a tunnel
 
@@ -153,6 +153,7 @@ Set these in `hub/.env`. The defaults are the values in the code, and in `.env.e
 | `HUB_WORKER_DB_PASSWORD` | none (required) | Role `hub_worker` |
 | `HUB_SIGNING_KEY_PATH` | `./secrets/hub_signing_key` | Host path of the signing key file, mounted as a Docker secret |
 | `HUB_SIGNING_KEY_DIR` | `./secrets` | Host directory that `hub-admin` writes the key into. It must be the directory of `HUB_SIGNING_KEY_PATH` |
+| `HUB_ROLE` | `auto` | `auto`: a standby while the database is a replica, active otherwise. `standby`: the fence, never write. See [Standby hub](#standby-hub) |
 
 The signing key is never read from the environment. Only its file path is.
 
@@ -625,11 +626,13 @@ docker compose run --rm hub-admin <command>
 | `never remove <value>` | Removes a value from the never-list |
 | `never list` | Lists the never-list |
 | `node suspend <fingerprint>` / `node unsuspend <fingerprint>` | Suspends or restores a node |
-| `node list [--inactive DAYS]` | Lists the members, oldest contact first: fingerprint, pseudonym, day joined, day of the last request, day of the last batch, `active` or `dormant` (plus the standing when it is not `active`) and the day it expires. `--inactive DAYS` keeps the nodes with no request for at least DAYS days |
+| `node list [--inactive DAYS]` | Lists the members, oldest contact first: fingerprint, pseudonym, day joined, day of the last request, day of the last batch, the SuckerPot version sent with the last batch (`-` for older nodes and source builds), `active` or `dormant` (plus the standing when it is not `active`) and the day it expires. `--inactive DAYS` keeps the nodes with no request for at least DAYS days |
 | `node expire <fingerprint>... [--yes]` | Expires members at once, the same deletion as the automatic expiry and as a leave. It shows them and asks you to type `expire N`; `--yes` skips the question (needed without a terminal). Audited with the count only |
 | `stats` | Prints the figures |
+| `status` | The role (`active` or `standby`, and why: `primary`, `replica` or `fenced`), the promotion epoch, the replication state (on a standby: receiver, received and replayed WAL, lag; on a primary: connected standbys and replication slots) and the number of nodes per SuckerPot version |
+| `promote [--yes] [--wait SECONDS]` | Turns a standby into the active hub: `pg_promote`, then the epoch goes up by one. Asks you to type `promote`. Refuses on a hub that is not a replica, and while `HUB_ROLE=standby` is set. See [Failover](#failover-the-primary-is-gone) |
 
-There is no web admin. The CLI keeps the attack surface small. Every change above writes a `hub_audit` row with the action and counts only: no link, no fingerprint, no node id.
+There is no web admin and no status page: `status` and `node list` are the fleet view. The CLI keeps the attack surface small. On a standby, the commands that change something answer `this hub is a standby (its database is a read-only replica): run it on the active hub`. Every change above writes a `hub_audit` row with the action and counts only: no link, no fingerprint, no node id.
 
 There is no `verify pause`. The API (`hub_api`) cannot read worker markers, and a pause that only the worker honoured would let verifiers keep leasing. To stop verification, set `HUB_VERIFY_MODE=off` and restart the hub, or `review` to hold new tasks for approval. To stop one verifier, `node role revoke`. To stop sending, `abusech cancel --all-verified` or `HUB_ABUSECH_MODE=off`.
 
@@ -648,6 +651,8 @@ Each cycle runs these steps. A failing step is logged by type and does not stop 
 9. Queues, approves and sends reports, if the mode allows it.
 10. Queues, approves and sends abuse.ch submissions, if a mode and an Auth-Key are set.
 11. Writes a heartbeat. The container health check fails when the heartbeat is older than three cycles.
+
+On a standby hub the worker runs none of these steps: no consensus, no file, no report, no mail, no outside lookup, no heartbeat. It looks at the role every 30 seconds and starts a normal cycle once the hub is promoted.
 
 Beside the cycle, with `HUB_TRAP_PACK_KEY` set, the trap pack relay checks the release `trap-packs` every `HUB_TRAP_RELAY_INTERVAL_S` (see [Trap pack relay](#trap-pack-relay)).
 
@@ -701,12 +706,159 @@ If the key is lost, make a new one with `gen-signing-key`, publish the new `hub_
 
 If the key leaks, an attacker can sign fake answers that nodes would accept. Make a new key at once, publish it through a channel you trust, and ask nodes to update. Treat every answer signed in the time between as suspect.
 
+## Standby hub
+
+The network can have a second hub that takes over when the primary is gone: a **warm standby with a manual failover**. The design is [M40](../docs/dev/design/m40.md). The rules:
+
+- There is never more than one writable (active) hub. The standby holds a live, read-only copy of the primary's database and does nothing else until a person promotes it.
+- Each hub has **its own** signing key and **its own** feed key. Private keys are never copied from one hub to the other. Releases pin the public keys of both hubs, so nodes accept either hub.
+- Nodes list both hubs (`NETWORK_HUB_URL`, primary first). They use the primary while it says it is active, move to the standby only once it is promoted, and come back to the primary when it is active again (see [The SuckerPot network](../docs/network.md#when-the-hub-is-down)).
+- Either operator can run every step below. Talk to each other before a failover whenever you can.
+
+```{warning}
+**The standby operator holds a full copy of the hub's data**: node keys, pseudonyms, countries, enrolment days, 14 days of observations per node, report texts and the audit log, kept up to date in real time. Run the standby only on a host and by a person you would trust with the primary itself, with the same no-log rules (see [Privacy](#privacy-what-is-and-is-not-logged)).
+```
+
+### How it works
+
+| Part | Primary | Standby |
+| --- | --- | --- |
+| Database | PostgreSQL, writable | A streaming replica (physical replication, asynchronous, with a replication slot) |
+| Role (`hub-admin status`) | `active (primary)` | `standby (replica)` |
+| `GET /v1/info?role=1` | `role: active`, `epoch: N` | `role: standby`, `epoch: N` (the epoch replicates) |
+| API | Everything | Signed requests are checked without writing anything. `GET /v1/node` and `GET /v1/network` are served; every other request gets a signed `hub_standby` (HTTP 503) |
+| Worker | Every step | Nothing: no file, no report, no mail, no outside lookup |
+| Signing key, feed key | Its own | Its own (pinned by nodes too) |
+| SMTP, report wording, abuse.ch key, lookup keys | Its own `.env` and files | Its own `.env` and files: after a failover, reports go out from the standby operator's mailbox |
+| Database role passwords | `HUB_DB_PASSWORD`, `HUB_API_DB_PASSWORD`, `HUB_WORKER_DB_PASSWORD` | **The same three values** (roles live in the replicated catalogue) |
+
+The **epoch** counts promotions. `hub-admin promote` raises it by one. A node never goes back to an active hub with a lower epoch than one it has seen, so an old primary that comes back after a failover, without its fence, is ignored by nodes that already moved.
+
+What does not replicate, and how it is handled: the feed files, `network.json` and the relayed trap bundles live on each host's `feeds` volume; the new active hub writes them again in its first cycles (`feeds rebuild` forces the feeds). Rate limits are in memory and start empty. Right after a promotion the API refuses requests signed before the promotion (`stale_timestamp`): replication may have lost the old primary's last nonces, and nodes simply sign a new request.
+
+### Before you start
+
+- Two hosts, each set up as in [First deployment](#first-deployment) (the standby can use the [tunnel](#behind-a-tunnel) overlay too). The standby needs its own `HUB_DOMAIN` and `HUB_FEEDS_DOMAIN`.
+- A **WireGuard tunnel between the two hosts**, run by the operating systems (for example `wg-quick`), with one tunnel address per host. The examples use `192.0.2.1` (primary) and `192.0.2.2` (standby); use your own private tunnel addresses. Replication never crosses the public tunnel or Cloudflare.
+- The same hub version on both hosts, migrated on the primary first (the standby gets the schema by replication).
+
+### Set up the primary
+
+1. Create the replication user and its slot, in `psql` inside `hub-db` (`\password` asks for the password, so it never lands in a shell history):
+
+   ```bash
+   docker compose exec hub-db psql -U hub -d hub
+   ```
+
+   ```sql
+   CREATE ROLE replicator WITH REPLICATION LOGIN;
+   \password replicator
+   SELECT pg_create_physical_replication_slot('standby');
+   ```
+
+2. Copy `pg/pg_hba.conf.example` to `pg/pg_hba.conf` (not tracked) and put the **standby's** tunnel address on the `replication` line (`192.0.2.2/32`). Only that address may replicate; nothing else on the tunnel can connect.
+
+3. Set in `.env`: `HUB_REPL_BIND=192.0.2.1` (this host's tunnel address; PostgreSQL is published there and nowhere else). Optional: `HUB_REPL_MAX_WAL` (default `8GB`), the most WAL the slot may hold back while the standby is away, so a long absence cannot fill the disk.
+
+4. Restart with the replication overlay (add the tunnel overlay if you use it):
+
+   ```bash
+   docker compose -f docker-compose.yml -f docker-compose.replication.yml up -d
+   ```
+
+5. In the host firewall, allow TCP 5432 on the WireGuard interface from the standby's tunnel address only. The overlay gives `hub-db` a route out (the `hub-repl` network): limit its outbound traffic to the peer, port 5432.
+
+### Set up the standby
+
+1. Make **its own** keys: `gen-signing-key` and, if the feeds are on, `gen-feed-key` (see [First deployment](#first-deployment) and [The feed key](#the-feed-key)). Send the two **public** keys and the two public names to the project, to be pinned in a release (see [Publish the standby to nodes](#publish-the-standby-to-nodes)).
+
+2. Write `.env` like a primary's, with these differences:
+
+   - the same three database passwords as the primary;
+   - its own `HUB_DOMAIN`, `HUB_FEEDS_DOMAIN`, `HUB_SMTP_*`, `HUB_REPORT_REPLY_TO`, `HUB_ABUSECH_AUTH_KEY` and lookup keys (copy the report wording file too, if the primary uses one);
+   - the same modes as the primary (`HUB_REPORT_MODE`, `HUB_FEED_MODE`, `HUB_VERIFY_MODE`, ...), so a promotion changes nothing for nodes;
+   - `HUB_ROLE=auto` (the default);
+   - `HUB_REPL_BIND=192.0.2.2`, and `pg/pg_hba.conf` with the **primary's** tunnel address on the replication line (it is used after a failover, when the old primary replicates from this host).
+
+3. Clone the primary into the empty database volume. Stop the hub first if it was ever started, and empty the volume (`docker volume rm` then `docker volume create` of `<prefix>_db-data`): a standby starts from a copy, never from its own data.
+
+   ```bash
+   docker compose stop
+   read -rs PGPASSWORD   # the replicator password, not echoed
+   docker compose -f docker-compose.yml -f docker-compose.replication.yml run --rm --no-deps \
+     -e PGPASSWORD="$PGPASSWORD" --entrypoint pg_basebackup hub-db \
+     -h 192.0.2.1 -U replicator -D /var/lib/postgresql/data -X stream -S standby -R -P
+   unset PGPASSWORD
+   ```
+
+   `-R` writes `standby.signal` and the connection settings into the data directory (the password included: the volume is as sensitive as the primary's). `-S standby` uses the slot made on the primary.
+
+4. Start it with the replication overlay:
+
+   ```bash
+   docker compose -f docker-compose.yml -f docker-compose.replication.yml up -d
+   docker compose run --rm hub-admin status
+   ```
+
+   `hub-migrate` sees a replica and stops with success. `status` must say `role: standby (replica)` and `receiver: streaming`. On the primary, `status` lists the standby as `streaming` and the slot as `active`.
+
+5. Check from outside: `curl -s 'https://<standby domain>/v1/info?role=1'` answers `"role":"standby"` with the standby's own `hub_key`.
+
+Watch `status` on both hosts. On the primary, an `INACTIVE` slot that holds more and more WAL means the standby is away; past `HUB_REPL_MAX_WAL` the slot is lost and the standby must be cloned again. On the standby, a receiver that is not `streaming` is the alarm (the age of the last replayed change also grows while the primary is simply idle).
+
+### Publish the standby to nodes
+
+Releases ship the standby in `config/network-defaults.env` (and its byte-for-byte copy in `netproto/suckerpot_netproto/data/network_defaults.env`):
+
+```
+NETWORK_HUB_STANDBY_URL=https://hub-standby.example.org
+NETWORK_HUB_STANDBY_KEY=<the standby's hub_key>
+NETWORK_FEED_STANDBY_URL=https://feeds-standby.example.org/v1
+NETWORK_FEED_STANDBY_KEY=<the standby's feed public key, RW...>
+```
+
+While these hold their `<PLACEHOLDER>` values, nodes know no standby, and the release workflow still publishes (the standby lines are optional; the primary lines are not). Nodes then pin both hubs' keys and try the primary first. Participant nodes without a VPN reach the standby hosts after their next `./scripts/participant.sh direct` (it rewrites the `hubproxy` allow-list).
+
+### Failover: the primary is gone
+
+1. **Decide.** The primary is down and will not be back soon, or it must be taken away. Try to reach the other operator. Never promote while the primary may still be writing: two active hubs would split the network (nodes sending to both, two report senders, two feed serials).
+2. **Fence the primary**, if it still runs or may restart by itself (a rebooted VM restarts its containers): set `HUB_ROLE=standby` in its `.env` and run `docker compose up -d`, or stop it (`docker compose stop`). If nobody can reach it, its operator sets the fence **before** it is started again. A fenced hub answers `role: standby` and writes nothing, whatever its database says.
+3. **Promote the standby:**
+
+   ```bash
+   docker compose run --rm hub-admin promote
+   ```
+
+   It shows the replication state, asks you to type `promote`, calls `pg_promote`, raises the epoch and writes an audit row. The API and the worker see the new role within 30 seconds; nothing needs a restart. Changes the standby had not received yet (seconds, usually) are lost: a node whose batch was lost sees it as sent; the network catches up the next day.
+4. **After the promotion**, on the new active hub: `feeds rebuild` (if the feeds are on), `status`, and the usual review queues (`reports list --state queued`). Nodes move within one worker cycle (about 15 minutes). Run `docker compose up -d` once, so that `hub-migrate` runs on the now writable database.
+
+### Failback: back to the primary
+
+Planned, when the old primary's host is healthy again. Its database has diverged (it may hold writes the standby never got) and must be rebuilt as a replica of the new active hub. Keep it fenced (`HUB_ROLE=standby`) until step 4.
+
+1. **On the new active hub**, create a slot for the old primary: `SELECT pg_create_physical_replication_slot('standby');`.
+2. **On the old primary**, rebuild its database as a replica, in one of two ways:
+   - **`pg_rewind`** (fast; possible because the overlay sets `wal_log_hints`): stop `hub-db` cleanly, then run `pg_rewind --target-pgdata=/var/lib/postgresql/data --source-server='host=192.0.2.2 user=hub dbname=hub' -R` in a one-off `hub-db` container as for the clone, with `PGPASSWORD` set to the database owner's password. The source must let the owner in from the tunnel for this: add a temporary line `host hub hub 192.0.2.1/32 scram-sha-256` above the others in the active hub's `pg/pg_hba.conf`, run `SELECT pg_reload_conf();` there, and remove the line (and reload) right after.
+   - **A fresh clone** (simplest, always works): empty its database volume and run the `pg_basebackup` of [Set up the standby](#set-up-the-standby), step 3, against the new active hub (`-h 192.0.2.2`).
+3. Start it with the replication overlay (still fenced) and wait until `status` on both sides shows it `streaming` with no lag.
+4. **Switch over.** Fence the active hub (`HUB_ROLE=standby`, `docker compose up -d`), check on the old primary that the received and replayed positions stop moving and match, remove its fence (`HUB_ROLE=auto`), then `hub-admin promote` on it. The epoch goes up again, so nodes return to it on their return schedule.
+5. **Rebuild the other host as the standby** (step 2 against the primary, a slot on the primary, `HUB_ROLE=auto`), and drop the slots nobody uses any more (`SELECT pg_drop_replication_slot('<name>');`).
+
+The same steps work in the other direction: either host can be the primary, as long as only one is active at a time.
+
+### Limits
+
+- The failover is manual on purpose: nobody is woken up, and nodes wait (`hub_unreachable`) until someone promotes the standby.
+- Replication is asynchronous: the last seconds before a crash can be lost.
+- A node that restarts while only an unfenced old primary answers would use it. The fence of step 2 prevents this.
+- Participant nodes without a VPN that were installed before the standby existed reach it only after `./scripts/participant.sh direct`.
+
 ## Health and monitoring
 
 | Check | Healthy when |
 | --- | --- |
 | `hub-api` | `GET /healthz` on `127.0.0.1:8080` returns 200 |
-| `hub-worker` | `python -m hub.worker --health`: the last heartbeat is less than three cycles old |
+| `hub-worker` | `python -m hub.worker --health`: the last heartbeat is less than three cycles old (on a standby: the database answers) |
 | `hub-db` | `pg_isready` answers |
 | `hub-backup` | A dump is less than 26 hours old |
 | `caddy` | Port 443 accepts connections |
@@ -726,6 +878,7 @@ The integration run uses its own project name and its own volumes, and removes t
 
 - No web admin. Everything is done through the CLI.
 - No restore script yet (see [Restoring](#restoring)).
+- One active hub at a time. A standby takes over only after a manual promotion (see [Standby hub](#standby-hub)).
 - Takedown votes are not sent by nodes yet, so no target becomes `taken_down`.
 - Command-server reports are always reviewed by hand. The hub never connects to a target itself. A confirmed target is a judgement by consensus, not a proof.
 - The community feeds are off until the project identity is set (the feed domain, the feed key and the delisting mailbox), and until a short legal review is done. `HUB_FEED_MODE` stays `off` until then.

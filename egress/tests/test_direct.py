@@ -86,6 +86,18 @@ def test_direct_scope_without_feed_or_hub() -> None:
     assert EgressSettings.from_env({"EGRESS_MODE": "direct"}).scope_hosts == frozenset()
 
 
+def test_direct_scope_names_every_listed_hub_and_feed_site() -> None:
+    """M40: a primary and a standby hub (and feed site) are all in the scope, nothing else."""
+    s = EgressSettings.from_env(
+        {
+            "EGRESS_MODE": "direct",
+            "NETWORK_HUB_URL": f"https://{HUB},https://hub2.example.net",
+            "NETWORK_FEED_URL": f"https://{FEED}/v1,https://feeds2.example.net/v1",
+        }
+    )
+    assert s.scope_hosts == {HUB, FEED, "hub2.example.net", "feeds2.example.net"}
+
+
 def test_bad_mode_raises() -> None:
     with pytest.raises(ValueError):
         EgressSettings.from_env({"EGRESS_MODE": "tor"})

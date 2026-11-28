@@ -258,9 +258,9 @@ async def test_node_list_shows_last_contact_and_state(env: Env, frozen_today: da
     fp_active, fp_gone = await _fp(env, active), await _fp(env, gone)
     lines = {line.split("\t")[0]: line.split("\t") for line in cli.lines[1:-1]}
     assert lines[fp_gone][3:] == [
-        str(TODAY - 25 * D), str(TODAY - 40 * D), "dormant", str(TODAY + 5 * D),
+        str(TODAY - 25 * D), str(TODAY - 40 * D), "-", "dormant", str(TODAY + 5 * D),
     ]  # fmt: skip
-    assert lines[fp_active][1] == "night?owl" and lines[fp_active][5] == "active"
+    assert lines[fp_active][1] == "night?owl" and lines[fp_active][6] == "active"
     assert cli.lines[-1] == "2 node(s), 1 dormant"
     assert await cli("node", "list", "--inactive", "20") == 0
     assert [line.split("\t")[0] for line in cli.lines[1:-1]] == [fp_gone]

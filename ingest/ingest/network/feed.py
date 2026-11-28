@@ -15,6 +15,10 @@ One cycle:
    anywhere keeps the last good data and only records an ``error_code``;
 5. ``seen_here`` from local data only (sessions, indicators, fetch targets, sample links).
 
+M40: with a primary and a standby feed site, steps 2 and 3 run against each site in order until
+one verifies; the index may be signed by any pinned feed key, and the serial never goes back
+across the pinned key set (the serial continues from one hub to the other).
+
 Nothing from the feed is logged, executed or contacted.
 """
 
@@ -73,6 +77,27 @@ class FeedFailure(Exception):
     def __init__(self, code: str) -> None:
         super().__init__(code)
         self.code = code
+
+
+def _verify_index_any(
+    body: bytes,
+    sig: str,
+    keys: list[minisign.PublicKey],
+    *,
+    now: datetime,
+    last_serial: int | None,
+) -> tuple[fm.IndexFile, minisign.PublicKey]:
+    """The index verified by one of the pinned keys, and that key. Raises the error of the last
+    key tried when none verifies."""
+    error: FeedError | None = None
+    for key in keys:
+        try:
+            return fp.verify_index(body, sig, key, now=now, last_serial=last_serial), key
+        except FeedError as exc:
+            if exc.code not in ("bad_signature", "wrong_key"):
+                raise
+            error = exc
+    raise error or FeedError("bad_signature", "no pinned feed key")
 
 
 def library_code(exc: FeedError) -> str:
@@ -342,9 +367,29 @@ class FeedWorker(FeatureWorker):
         await store.record_error(code, now)
 
     async def _cycle(self, store: FeedStore, now: datetime) -> None:
-        public = minisign.parse_public_key(self.feed.key)
-        client = FeedClient(self.feed, gate=self._gate, client=self._client)
+        keys = [minisign.parse_public_key(k) for k in self.feed.keys]
         old = await store.state()
+        first: Exception | None = None
+        for site in self.feed.sites():
+            client = FeedClient(site, gate=self._gate, client=self._client)
+            try:
+                await self._site(store, client, keys, old, now)
+                return
+            except EgressClosed:
+                raise  # the same gate for every site
+            except (FeedFailure, FeedHttpError, FeedTooLarge, FeedUnavailable, FeedError) as exc:
+                first = first or exc  # the primary's reason is the one shown
+        if first is not None:
+            raise first
+
+    async def _site(
+        self,
+        store: FeedStore,
+        client: FeedClient,
+        keys: list[minisign.PublicKey],
+        old: FeedState | None,
+        now: datetime,
+    ) -> None:
         wanted = list(self.feed.lists)
         have = old.files if old else {}
         complete = old is not None and all(f"{lid}.json" in have for lid in wanted)
@@ -358,12 +403,12 @@ class FeedWorker(FeatureWorker):
             return
 
         sig = await client.get_text(f"{INDEX}.minisig")
-        # The serial space belongs to the key: a new key (another hub) starts afresh, the same
-        # key never goes back, even across a disable that wiped the lists.
-        same_key = old is not None and old.key_id == public.key_id_hex
-        index = fp.verify_index(
-            resp.body, sig, public, now=now, last_serial=old.serial if old and same_key else None
-        )
+        # The serial space belongs to the pinned key set: a new key set (another network) starts
+        # afresh; within the set (a primary and a standby hub, M40) the serial never goes back,
+        # even across a disable that wiped the lists.
+        same_set = old is not None and old.key_id in {k.key_id_hex for k in keys}
+        last = old.serial if old and same_set else None
+        index, public = _verify_index_any(resp.body, sig, keys, now=now, last_serial=last)
 
         new_files: dict[str, dict[str, Any]] = {
             INDEX: {"sha256": hashlib.sha256(resp.body).hexdigest(), "etag": resp.etag}

@@ -380,3 +380,38 @@ def test_migrate_drops_the_variables_of_the_removed_llm_explainer(
     again = sandbox.run("scripts/env-migrate.sh")
     assert again.returncode == 0 and "LLM" not in again.stdout
     assert (sandbox.root / ".env").read_text() == text
+
+
+def test_migrate_adds_the_standby_hosts_to_a_direct_participant(
+    sandbox: Sandbox, parse_env: Callable[[Path], dict[str, str]]
+) -> None:
+    """M40: a release that names a standby hub widens HUBPROXY_ALLOW, by additions only."""
+    defaults = (ROOT / "config" / "network-defaults.env").read_text(encoding="utf-8")
+    (sandbox.root / "config").mkdir(exist_ok=True)
+    allow = "suckerpot-hub.selfhostr.io:443,suckerpot-feeds.selfhostr.io:443"
+    sandbox.write_env(BASE_ENV + f"EGRESS_MODE=direct\nHUBPROXY_ALLOW={allow}\n")
+    # Placeholders: no standby, nothing changes.
+    (sandbox.root / "config" / "network-defaults.env").write_text(defaults, encoding="utf-8")
+    assert sandbox.run("scripts/env-migrate.sh").returncode == 0
+    assert parse_env(sandbox.root / ".env")["HUBPROXY_ALLOW"] == allow
+    standby = (
+        defaults.replace("<STANDBY_HUB_URL>", "https://hub2.example.net")
+        .replace("<STANDBY_HUB_KEY>", "A" * 43)
+        .replace("<STANDBY_FEED_URL>", "https://feeds2.example.net/v1")
+        .replace("<STANDBY_FEED_KEY>", "RWQ" + "A" * 53)
+    )
+    (sandbox.root / "config" / "network-defaults.env").write_text(standby, encoding="utf-8")
+    proc = sandbox.run("scripts/env-migrate.sh")
+    assert proc.returncode == 0, proc.stderr
+    assert parse_env(sandbox.root / ".env")["HUBPROXY_ALLOW"] == (
+        allow + ",hub2.example.net:443,feeds2.example.net:443"
+    )
+    assert "standby hub" in proc.stdout
+    # A hub-only list gets the standby hub only.
+    sandbox.write_env(
+        BASE_ENV + "EGRESS_MODE=direct\nHUBPROXY_ALLOW=suckerpot-hub.selfhostr.io:443\n"
+    )
+    assert sandbox.run("scripts/env-migrate.sh").returncode == 0
+    assert parse_env(sandbox.root / ".env")["HUBPROXY_ALLOW"] == (
+        "suckerpot-hub.selfhostr.io:443,hub2.example.net:443"
+    )

@@ -1913,7 +1913,7 @@ if [ "$stack" = participant ]; then
 fi
 
 if [ "$stack" = participant ]; then
-  hub_host=$(url_host "$(env_get NETWORK_HUB_URL "$(network_default NETWORK_HUB_URL)")")
+  hub_host=$(url_host "$(first_item "$(env_get NETWORK_HUB_URL "$(network_default NETWORK_HUB_URL)")")")
   if [ "$fresh" = 0 ]; then
     pseudonym=$(sed -n 's/^NETWORK_PSEUDONYM=//p' .env | tail -n 1 | tr -d "\"'\r")
   fi

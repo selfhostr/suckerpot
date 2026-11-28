@@ -188,6 +188,7 @@ class MemberRow:
     counted: bool
     standing: str
     expires_day: date
+    software: str | None = None  # M40: the release sent with the last accepted batch
 
 
 async def members(
@@ -206,7 +207,7 @@ async def members(
         text(
             "SELECT substr(encode(sha256(n.pubkey), 'hex'), 1, 8) AS fp, n.pseudonym, "  # noqa: S608
             f"n.enrolled_day, n.last_active_day, {LAST_BATCH} AS last_batch, "
-            f"{ACTIVE} AS counted, n.standing FROM nodes n "
+            f"{ACTIVE} AS counted, n.standing, n.software FROM nodes n "
             "WHERE CAST(:since AS date) IS NULL OR n.last_active_day <= :since "
             "ORDER BY n.last_active_day, n.enrolled_day, fp"
         ),
@@ -222,6 +223,7 @@ async def members(
             counted=bool(r.counted),
             standing=r.standing,
             expires_day=r.last_active_day + timedelta(days=expire_days),
+            software=r.software,
         )
         for r in rows
     ]

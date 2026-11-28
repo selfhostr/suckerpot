@@ -57,7 +57,7 @@ async def node_info(ctx: AppContext, session: AsyncSession, node: Node) -> model
 async def get_node(request: Request) -> Response:
     ctx = get_ctx(request)
     async with ctx.sessionmaker() as session:
-        caller, _ = await authenticate(request, ctx, session)
+        caller, _ = await authenticate(request, ctx, session, allow_standby=True)
         node = (await session.execute(select(Node).where(Node.id == caller.node_id))).scalar_one()
         out = await node_info(ctx, session, node)
     return reply(request, ctx, 200, out.model_dump(mode="json"))

@@ -97,6 +97,9 @@ class TrapSettings:
     key: str = ""  # the pack public key, RW...
     feed_url: str = ""  # NETWORK_FEED_URL as the node resolves it (defaults included)
     directory: Path = Path("/traps")
+    # M40: every feed site in order (primary, standby). Empty means just ``feed_url``. The
+    # bundle is signed by the project, not by a hub, so any listed site may relay it.
+    feed_urls: tuple[str, ...] = ()
 
     @property
     def configured(self) -> bool:
@@ -105,6 +108,11 @@ class TrapSettings:
     @property
     def base_url(self) -> str:
         return f"{self.feed_url}/{SUBDIR}"
+
+    @property
+    def base_urls(self) -> tuple[str, ...]:
+        urls = self.feed_urls or ((self.feed_url,) if self.feed_url else ())
+        return tuple(f"{u}/{SUBDIR}" for u in urls)
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> TrapSettings:
@@ -115,12 +123,11 @@ class TrapSettings:
             minisign.parse_public_key(key)  # FeedError is a ValueError
         # The feed URL resolves exactly as for the blocklist feed (and the direct-mode scope).
         url, _ = defaults.effective_pair(e, "NETWORK_FEED_URL", "NETWORK_FEED_KEY")
-        if url:
-            url = defaults.check_https_url(url, allow_path=True)
+        urls = defaults.check_url_list(url, allow_path=True) if url else ()
         directory = e.get("TRAP_PACKS_DIR", "").strip() or "/traps"
         if not directory.startswith("/") or ".." in directory.split("/"):
             raise ValueError("TRAP_PACKS_DIR must be an absolute path")
-        return cls(remote, key, url, Path(directory))
+        return cls(remote, key, urls[0] if urls else "", Path(directory), urls)
 
 
 # -- state ---------------------------------------------------------------------------------------
@@ -470,8 +477,24 @@ class TrapPackWorker(FeatureWorker):
         await store.save(state)
 
     async def _cycle(self, store: TrapStore, old: TrapState | None, now: datetime) -> None:
+        """Try the feed sites in order (M40); the first that serves a verified bundle wins."""
+        first: Exception | None = None
+        for base in self.trap.base_urls:
+            try:
+                await self._site(store, old, now, base)
+                return
+            except EgressClosed:
+                raise
+            except (TrapFailure, FeedHttpError, FeedTooLarge, FeedUnavailable, FeedError) as exc:
+                first = first or exc
+        if first is not None:
+            raise first
+
+    async def _site(
+        self, store: TrapStore, old: TrapState | None, now: datetime, base: str
+    ) -> None:
         public = minisign.parse_public_key(self.trap.key)
-        feed = FeedSettings(url=self.trap.base_url, key=self.trap.key)
+        feed = FeedSettings(url=base, key=self.trap.key)
         client = FeedClient(feed, gate=self._gate, client=self._client, scoped=True)
         same_key = old is not None and old.key_id == public.key_id_hex
         have = (self.trap.directory / ACTIVE).exists() and (

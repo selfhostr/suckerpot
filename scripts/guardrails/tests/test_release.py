@@ -1,6 +1,7 @@
 """Static checks of the release workflow and the image verification script (M28)."""
 
 import re
+import subprocess
 from pathlib import Path
 from typing import Any
 
@@ -140,6 +141,38 @@ def test_the_placeholder_gate_matches_the_real_file_format() -> None:
         "NETWORK_HUB_KEY=AAAAbase64key=\nNETWORK_HUB_URL=https://hub.example.org\n"
     )
     assert (ROOT / "config" / "network-defaults.env").is_file()
+
+
+def _run_gate(tmp: Path, defaults_text: str) -> int:
+    """Run the release workflow's placeholder step on a defaults file, as for a tag push."""
+    steps = _load()["jobs"]["prepare"]["steps"]
+    run = next(s for s in steps if "placeholder" in s.get("name", ""))["run"]
+    (tmp / "config").mkdir(exist_ok=True)
+    (tmp / "config" / "network-defaults.env").write_text(defaults_text, encoding="utf-8")
+    return subprocess.run(  # noqa: S603
+        ["/bin/bash", "-c", run], cwd=tmp, env={"EVENT": "push", "PATH": "/usr/bin:/bin"},
+        capture_output=True, check=False,
+    ).returncode  # fmt: skip
+
+
+def test_a_missing_standby_never_blocks_a_release(tmp_path: Path) -> None:
+    """M40: the optional NETWORK_*_STANDBY_* lines may keep their placeholders; the primary
+    values may not."""
+    real = (ROOT / "config" / "network-defaults.env").read_text(encoding="utf-8")
+    assert "NETWORK_HUB_STANDBY_URL=" in real
+    primary_ok = (
+        "NETWORK_DEFAULTS_VERSION=1\nNETWORK_HUB_URL=https://hub.example.org\n"
+        "NETWORK_HUB_KEY=AAAAbase64key\nNETWORK_FEED_URL=https://feeds.example.org/v1\n"
+        "NETWORK_FEED_KEY=RWQkey\n"
+    )
+    standby = (
+        "NETWORK_HUB_STANDBY_URL=<STANDBY_HUB_URL>\nNETWORK_HUB_STANDBY_KEY=<STANDBY_HUB_KEY>\n"
+        "NETWORK_FEED_STANDBY_URL=<STANDBY_FEED_URL>\nNETWORK_FEED_STANDBY_KEY=<STANDBY_FEED_KEY>\n"
+    )
+    assert _run_gate(tmp_path, primary_ok + standby) == 0
+    assert _run_gate(tmp_path, primary_ok) == 0
+    assert _run_gate(tmp_path, primary_ok.replace("AAAAbase64key", "<HUB_PUBLIC_KEY>")) != 0
+    assert _run_gate(tmp_path, standby + primary_ok.replace("RWQkey", "<FEED_KEY>")) != 0
 
 
 def test_verify_release_pins_the_same_cosign_and_identity_as_the_images() -> None:
