@@ -5,12 +5,30 @@ rules:
     priority: 20
     description: The provider says it acted (suspended, terminated, removed, null-routed).
     when:
-      any:
-        - {field: body, contains_any: ["has been suspended", "has been terminated",
-                                       "we have taken action", "action has been taken",
-                                       "has been removed", "null-routed",
-                                       "the server has been shut down",
-                                       "issue has been resolved", "customer has been notified and",
-                                       "service was terminated", "content was removed",
-                                       "has been blocked", "is no longer reachable"]}
-        - {field: subject, contains_any: ["resolved", "closed - action taken"]}
+      all:
+        - any:
+            - {field: body, contains_any: ["has been suspended", "has been terminated",
+                                           "we have taken action", "action has been taken",
+                                           "has been removed", "null-routed",
+                                           "the server has been shut down",
+                                           "issue has been resolved",
+                                           "customer has been notified and",
+                                           "service was terminated", "content was removed",
+                                           "has been blocked", "is no longer reachable"]}
+            - {field: subject, contains_any: ["resolved", "closed - action taken"]}
+        # A receipt that promises a review later is not an action, whatever boilerplate follows
+        # it ("we confirm receipt of your report, it will be reviewed and processed"). Such a
+        # mail is auto-ack-receipt in 50-auto-ack.yaml; keep both phrase lists the same.
+        - not:
+            all:
+              - {field: body, contains_any: ["confirm receipt", "confirm the receipt",
+                                             "confirming receipt", "acknowledge receipt",
+                                             "acknowledging receipt", "we have received your",
+                                             "we received your", "has been received"]}
+              - {field: body, contains_any: ["will be reviewed", "will be processed",
+                                             "will be evaluated", "will be investigated",
+                                             "will be looked into", "will be handled",
+                                             "will be addressed", "will be examined",
+                                             "will respond to you only if",
+                                             "will contact you only if",
+                                             "will only respond if", "will only contact you if"]}

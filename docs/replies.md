@@ -165,10 +165,10 @@ Each reply gets one class. The class is set by the first rule that fits. The rul
 
 | Class | Label in the dashboard | Meaning |
 | --- | --- | --- |
-| `resolved` | Resolved | The provider says it acted: suspended, removed, terminated, blocked, null-routed or no longer reachable. |
+| `resolved` | Resolved | The provider says it acted: suspended, removed, terminated, blocked, null-routed or no longer reachable. Not a receipt that says the report will be reviewed later, whatever follows it. |
 | `rejected` | Rejected | The provider says it is not theirs, not hosted by them, or refuses mail and asks you to use a web form (or says the inbox is not monitored). A matched web-form reply also marks the desk as form only, see below. |
 | `ticket_opened` | Ticket opened | A ticket or case number was found, and the mail is an automatic acknowledgement or says a ticket was created. Also "has been logged as ... is being investigated". |
-| `auto_ack` | Automatic receipt | An automatic reply, an out-of-office message or a bulk receipt, without a ticket. Also an acknowledgement that accepts mail but suggests a web form (the desk keeps getting mail, see below). |
+| `auto_ack` | Automatic receipt | An automatic reply, an out-of-office message or a bulk receipt, without a ticket. Also a receipt that says the report will be reviewed later ("we confirm receipt of your report, it will be reviewed and processed"), and an acknowledgement that accepts mail but suggests a web form (the desk keeps getting mail, see below). |
 | `bounce` | Bounced | A delivery failure. Your report did not reach the desk. |
 | `human_reply` | Answered by a person | Not automatic, from a known domain, with at least 20 characters of text. |
 | `unknown` | Reply not understood | None of the rules fit. Read the mail yourself. |

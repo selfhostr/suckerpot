@@ -16,6 +16,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 - The form queue shows one card per provider: every open form report of a provider (a reviewed one and the new draft, or several mailboxes the shared directory gives to one provider) is one kit with every address and one evidence file, and **Submitted** records them all in one step. `POST /api/v1/abuse/reports/{id}/submitted` takes the kit's `reports` list and refuses a kit that changed since it was read; the queue and the kit return `reports`, and the kit returns `fill`.
 
+### Fixed
+
+- Replies: a receipt that promises a later review ("We confirm receipt of your report. It will be reviewed and processed following our policies", as Namecheap sends) was classified **Resolved** when its boilerplate held a phrase like "has been removed" or its subject said "resolved". Such a mail is now an **Automatic receipt** (rule `auto-ack-receipt`), or **Ticket opened** when it carries a ticket number. Replies that say the provider acted ("has been blocked", "the server has been suspended", "the issue has been resolved") stay **Resolved**. Replies already stored keep their class until you reclassify them.
+- `scripts/verify-release.sh`: a tag missing from the checkout now fails with "tag vX not found locally; run `git fetch --tags origin`" instead of a misleading "the tag points at vX^{com".
+
 ## [0.15.2] - 2026-11-26
 
 ### Added

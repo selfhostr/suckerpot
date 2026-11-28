@@ -18,3 +18,22 @@ rules:
                                        "automatische antwort", "réponse automatique",
                                        "respuesta automática", "automatisch antwoord",
                                        "resposta automática"]}
+  - id: auto-ack-receipt
+    outcome: auto_ack
+    priority: 49
+    description: The provider confirms receipt and says the report will be reviewed later.
+    when:
+      # The same two lists as the exception in 20-resolved.yaml. Bounces, refusals, form desks
+      # and tickets run first and keep their outcome.
+      all:
+        - {field: body, contains_any: ["confirm receipt", "confirm the receipt",
+                                       "confirming receipt", "acknowledge receipt",
+                                       "acknowledging receipt", "we have received your",
+                                       "we received your", "has been received"]}
+        - {field: body, contains_any: ["will be reviewed", "will be processed",
+                                       "will be evaluated", "will be investigated",
+                                       "will be looked into", "will be handled",
+                                       "will be addressed", "will be examined",
+                                       "will respond to you only if",
+                                       "will contact you only if",
+                                       "will only respond if", "will only contact you if"]}

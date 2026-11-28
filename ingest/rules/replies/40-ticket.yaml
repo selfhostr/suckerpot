@@ -19,7 +19,8 @@ rules:
         - any:
             - {field: auto_submitted, startswith: "auto-"}
             - {field: body, contains_any: ["ticket has been created", "case has been opened",
-                                           "we have received your report"]}
+                                           "we have received your report",
+                                           "confirm receipt"]}
   - id: ticket-logged
     outcome: ticket_opened
     priority: 41
