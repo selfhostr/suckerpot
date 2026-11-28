@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.16.0] - 2026-11-28
+
 ### Added
 
 - Split a node across two hosts (M39): a **core** on the LAN (Valkey, database, ingest, dashboard, backups, VPN) and a **sensors host** in a DMZ that runs only the sensors, joined by a WireGuard tunnel you manage. `SUCKERPOT_ROLE=all|core|sensors` selects `docker-compose.core.yml` or `docker-compose.sensors.yml`; `all`, the default, is the single-host stack exactly as before. On the core, Valkey gets a TLS port reached only through the `corelink` relay, published on the tunnel address only (`SENSORS_LINK_BIND`, port 6379). On the sensors host each sensor keeps its own internal network and reaches it through the `sensorlink` relay, over TLS with the core's certificate pinned, with its own Valkey user. `scripts/split.sh` (`just split`) switches the role, makes the certificate (`link-init`), and exports to a file (mode 0600) only what the sensors host needs: the passwords of the enabled sensors' Valkey users, never another secret of the core. `scripts/check-role.sh` checks the settings in `just up` and `just update`. `just update`, `just rollback` and `just status` work on both hosts (no backup on the sensors host). `render-firewall.sh --core-link --tunnel-if IF` (core: only the link port from the tunnel, in `input` and in `forward`, where Docker's DNAT lands) and `--sensors-link IP:PORT` (sensors host) add the link rules; without them the ruleset is unchanged. See [Split across two hosts](docs/deployment.md#split-across-two-hosts) and [the design](docs/dev/design/m39.md).
@@ -1203,7 +1205,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Isolation: four networks with an internal backend, one Redis ACL user per sensor limited to `XADD` on its own stream, least-privilege database roles, no outbound route for the API, non-root read-only containers with all capabilities dropped.
 - The first review of the M1 stack found unbounded stream growth, egress, poison-message and default-credential issues; all were fixed and the second pass passed.
 
-[Unreleased]: https://github.com/selfhostr/suckerpot/compare/v0.15.2...HEAD
+[Unreleased]: https://github.com/selfhostr/suckerpot/compare/v0.16.0...HEAD
+[0.16.0]: https://github.com/selfhostr/suckerpot/compare/v0.15.2...v0.16.0
 [0.15.2]: https://github.com/selfhostr/suckerpot/compare/v0.15.1...v0.15.2
 [0.15.1]: https://github.com/selfhostr/suckerpot/compare/v0.15.0...v0.15.1
 [0.15.0]: https://github.com/selfhostr/suckerpot/compare/v0.14.2...v0.15.0

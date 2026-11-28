@@ -446,6 +446,16 @@ Newest entries at the bottom. One entry per milestone or significant step: date,
 - The participant installer asks its questions first (consent, node name, country checked against a local GeoIP database only), then runs alone with a progress bar and a log.
 - The ingest image gets `python -m ingest.network.cli update`, used by `participant.sh set-name` and `set-country`. No API change, no database change and no migration.
 
+## 2026-11-28: v0.16.0 (split node, hub fallback, form fill helper)
+
+- Five pull requests since v0.15.2 (#205, #206, #209, #210, and this release). The details are in `CHANGELOG.md`.
+- A node can run on two hosts (M39): a sensors host in a DMZ and a core on the LAN, joined by a WireGuard tunnel, with TLS and a pinned certificate between them. One host stays the default and is unchanged.
+- The network can have a warm standby hub run by a second operator (M40), with its own keys, a streaming replica and a manual promotion. Nodes follow the active hub on their own. Nodes now report their release to the hub.
+- The form queue has one card per provider and a browser fill helper that never submits.
+- A receipt acknowledgement is no longer classified as resolved; `verify-release.sh` explains a tag missing locally.
+- Both milestones went through a security review before merge.
+- Migrations: `h0014` on the hub (`hub_epoch`, `nodes.software`). None on the node.
+
 ## 2026-11-26: v0.15.2 (slow nodes, member expiry, countries from two members)
 
 - Three pull requests since v0.15.1 (#200, #201, #204). The details are in `CHANGELOG.md`.
