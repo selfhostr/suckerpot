@@ -799,3 +799,43 @@ def test_no_report_effect_means_no_reports_section() -> None:
     odd = _effect(line="Something else\x1b[31m")
     _, out = _render({"cli_raw": json.dumps(member_cli(report_effect=odd))})
     assert "Something else" not in out
+
+
+def _in_use(**kw: Any) -> dict[str, Any]:
+    doc: dict[str, Any] = {
+        "slot": "primary", "host": "hub.example.org", "index": 1, "hubs": 2, "epoch": 1,
+        "max_epoch": 1, "switches": 0, "switched_at": None,
+    }  # fmt: skip
+    doc.update(kw)
+    return doc
+
+
+def test_the_hub_in_use_is_shown_with_several_hubs() -> None:
+    """M40: which listed hub the node uses, its epoch and the last switch. Never a warning."""
+    rc, out = _render({"cli_raw": json.dumps(member_cli(hub_in_use=_in_use()))})
+    assert rc == 0, out
+    assert "Hub in use: primary (hub.example.org), epoch 1, no switch since ingest started" in out
+    standby = _in_use(
+        slot="standby", host="hub2.example.org", index=2, epoch=2, max_epoch=2, switches=1,
+        switched_at=iso(timedelta(hours=3)),
+    )  # fmt: skip
+    rc, out = _render({"cli_raw": json.dumps(member_cli(hub_in_use=standby))})
+    assert rc == 0, out
+    assert "Hub in use: standby (hub2.example.org), epoch 2, switched 3 h ago" in out
+    assert "Hub contact: OK, 12 min ago (hub2.example.org, signature verified)" in out
+    rc, out = _render({"cli_raw": json.dumps(member_cli(hub_in_use=standby))}, "--json")
+    doc = json.loads(out)
+    assert doc["hub_in_use"]["slot"] == "standby" and doc["network"]["hub_in_use"]["epoch"] == 2
+    none = _in_use(slot=None, host=None, index=None)
+    _, out = _render({"cli_raw": json.dumps(member_cli(hub_in_use=none))})
+    assert "Hub in use: none right now" in out
+
+
+def test_one_hub_adds_no_hub_in_use_line() -> None:
+    _, out = _render({"cli_raw": json.dumps(member_cli(hub_in_use=_in_use(hubs=1)))})
+    assert "Hub in use" not in out
+    _, out = _render({})  # an older ingest image: no key at all
+    assert "Hub in use" not in out
+    odd = _in_use(host="hub.example.org\x1b[31m")
+    _, out = _render({"cli_raw": json.dumps(member_cli(hub_in_use=odd))})
+    assert "\x1b" not in out and "Hub in use: primary (?)" in out

@@ -1853,6 +1853,18 @@ class NetworkFeedStateRow(Base):
     )
 
 
+class NetworkHubEpochRow(Base):
+    """The highest hub epoch each pinned hub key signed (M40 follow-up): the node-side fence."""
+
+    __tablename__ = "network_hub_epochs"
+
+    hub_key: Mapped[str] = mapped_column(Text, primary_key=True)
+    epoch: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    seen_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=_now(), nullable=False
+    )
+
+
 class TrapStateRow(Base):
     """The signed trap pack bundle this node last accepted (M37 P2): one row."""
 

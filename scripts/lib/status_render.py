@@ -24,6 +24,7 @@ The network shape (written by ingest/network/cli.py) is read defensively: every 
     hub {host, last_contact, signature_ok}, sent [{day, sources, links, files}],
     sessions_24h {sensor: n}, warnings [code], errors [code],
     report_effect {verdict, pairs, needed, seen_reported, seen_control, lo, hi, line} | null
+    hub_in_use {slot, host, index, hubs, epoch, max_epoch, switches, switched_at} | null  (M40)
     network {membership {desired, last_error, auto_retry}}   (older ingest images: no auto_retry)
 
 Prints the text report (or JSON with --json, or a few lines with --brief: the view of the menu and
@@ -553,7 +554,8 @@ def render_text(doc: dict[str, Any], info: dict[str, Any], now: datetime) -> str
         if cli.get("counts_from"):
             out.append(f"  Counts toward consensus from {cli['counts_from']}")
         contact = _when(hub.get("last_contact"))
-        host = hub.get("host") or "hub"
+        in_use = _dict(cli.get("hub_in_use"))
+        host = _host(in_use.get("host")) or hub.get("host") or "hub"
         if contact is None:
             out.append(f"  Hub contact: none yet ({host})")
         else:
@@ -561,6 +563,9 @@ def render_text(doc: dict[str, Any], info: dict[str, Any], now: datetime) -> str
             out.append(
                 f"  Hub contact: {'OK' if hub.get('signature_ok') else 'PROBLEM'}, {_ago(contact, now)} ({host}, {sig})"
             )
+        line = hub_in_use_line(in_use, now)
+        if line:
+            out.append(f"  {line}")
         code = info["error_code"]
         if code and code not in QUIET_ERRORS:
             key = "egress_closed_direct" if code == "egress_closed" and cli.get("path") == "direct" else code
@@ -625,6 +630,32 @@ def render_text(doc: dict[str, Any], info: dict[str, Any], now: datetime) -> str
     out.append("")
     out.append("Exit code 0 = OK, 1 = warning, 2 = error.")
     return "\n".join(out)
+
+
+def _host(value: Any) -> str:
+    """A host name as ingest wrote it, or "" for anything that is not one."""
+    text = value if isinstance(value, str) else ""
+    ok = 0 < len(text) <= 253 and all(c.isascii() and (c.isalnum() or c in ".-") for c in text)
+    return text if ok else ""
+
+
+def hub_in_use_line(in_use: dict[str, Any], now: datetime) -> str:
+    """Which of several listed hubs the node uses (M40). Empty with one hub: the contact line
+    already names it."""
+    if _n(in_use.get("hubs")) < 2:
+        return ""
+    slot = in_use.get("slot")
+    if slot not in ("primary", "standby"):
+        return "Hub in use: none right now (no listed hub proved it is active; it keeps trying)"
+    host = _host(in_use.get("host")) or "?"
+    epoch = _n(in_use.get("epoch"))
+    switched = _when(in_use.get("switched_at"))
+    since = (
+        f"switched {_ago(switched, now)}"
+        if switched is not None
+        else "no switch since ingest started"
+    )
+    return f"Hub in use: {slot} ({host}), epoch {epoch}, {since}"
 
 
 def _profile_line(cli: dict[str, Any]) -> str:
@@ -763,6 +794,7 @@ def main(argv: list[str]) -> int:
             },
             "firewall": doc.get("firewall"),
             "report_effect": _dict(info["cli"]).get("report_effect"),
+            "hub_in_use": _dict(info["cli"]).get("hub_in_use"),
             "needs_attention": [
                 {"problem": p, "fix": c} for p, c in needs_attention(doc, info)
             ]

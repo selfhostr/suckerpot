@@ -357,3 +357,39 @@ class SqlStore:
 
 def _day(value: str | None) -> date | None:
     return None if value is None else date.fromisoformat(value)
+
+
+class SqlHubEpochs:
+    """The node-side epoch fence across restarts (M40): the highest epoch each pinned hub key
+    signed in a ``/v1/info?role=1`` answer (``network_hub_epochs``, a handful of rows). Public
+    values only: a hub's public key and a counter."""
+
+    def __init__(self, factory: async_sessionmaker[AsyncSession]) -> None:
+        self.factory = factory
+
+    async def load(self) -> dict[str, int]:
+        async with self.factory() as session:
+            rows = await session.execute(text("SELECT hub_key, epoch FROM network_hub_epochs"))
+            return {r.hub_key: int(r.epoch) for r in rows}
+
+    async def save(self, epochs: dict[str, int], pinned: tuple[str, ...]) -> None:
+        """Raise the stored epochs (never lower one), and forget keys that are no longer pinned."""
+        async with self.factory() as session, session.begin():
+            for key, epoch in sorted(epochs.items()):
+                await session.execute(
+                    text(
+                        """
+                        INSERT INTO network_hub_epochs (hub_key, epoch, seen_at)
+                        VALUES (:k, :e, now())
+                        ON CONFLICT (hub_key) DO UPDATE
+                        SET epoch = GREATEST(network_hub_epochs.epoch, EXCLUDED.epoch),
+                            seen_at = now()
+                        WHERE EXCLUDED.epoch > network_hub_epochs.epoch
+                        """
+                    ),
+                    {"k": key, "e": epoch},
+                )
+            await session.execute(
+                text("DELETE FROM network_hub_epochs WHERE NOT (hub_key = ANY(:keys))"),
+                {"keys": list(pinned)},
+            )

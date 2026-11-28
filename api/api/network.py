@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 from datetime import UTC, date, datetime, timedelta
 from typing import Annotated, Any, Literal
 
@@ -127,7 +128,38 @@ async def _membership(db: AsyncSession) -> Any:
     ).one_or_none()
 
 
-def status_body(row: Any) -> dict[str, Any]:
+_HOST = re.compile(r"^[a-z0-9.-]{1,253}$")
+
+
+def _count(value: Any) -> int:
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else 0
+
+
+def hub_in_use(raw: Any) -> dict[str, Any] | None:
+    """Which hub the network worker uses (M40), from its status row: ``slot`` (``primary`` or
+    ``standby``, null while no listed hub proved it is active), ``host``, ``hubs`` (how many are
+    listed), ``epoch`` and ``switched_at`` (the last change of hub since ingest started). Null
+    until the worker published it. Checked field by field: only known shapes reach the page."""
+    if not isinstance(raw, dict):
+        return None
+    hosts = [h for h in raw.get("hosts") or [] if isinstance(h, str) and _HOST.match(h)]
+    slot = raw.get("slot") if raw.get("slot") in ("primary", "standby") else None
+    host = raw.get("host") if isinstance(raw.get("host"), str) and raw["host"] in hosts else None
+    switched = raw.get("switched_at")
+    try:
+        when = datetime.fromisoformat(switched) if isinstance(switched, str) else None
+    except ValueError:
+        when = None
+    return {
+        "slot": slot if host is not None else None,
+        "host": host if slot is not None else None,
+        "hubs": len(hosts),
+        "epoch": _count(raw.get("epoch")),
+        "switched_at": when.astimezone(UTC).isoformat() if when and when.tzinfo else None,
+    }
+
+
+def status_body(row: Any, hub: Any = None) -> dict[str, Any]:
     """The ``GET /network/status`` answer (the shape of ``NetworkStatus`` in the web app)."""
     code = row.last_error_code if row is not None else None
     waiting = WAITING.get(code) if code else None
@@ -147,11 +179,28 @@ def status_body(row: Any) -> dict[str, Any]:
         "next_submit_at": _stamp(row.next_submit_at) if row else None,
         "last_error_code": None if code in HIDDEN_CODES else code,
         "waiting": waiting,
+        "hub": hub_in_use(hub),
     }
 
 
+async def _hub_detail(db: AsyncSession) -> Any:
+    """The worker's ``hub_router`` status detail, or None (no row yet, or an older ingest)."""
+    try:
+        return (
+            await db.execute(
+                text(
+                    "SELECT detail -> 'hub_router' AS hub FROM enrichment_status "
+                    "WHERE name = 'network'"
+                )
+            )
+        ).scalar_one_or_none()
+    except DBAPIError:
+        await db.rollback()
+        return None
+
+
 async def _status(db: AsyncSession) -> JSONResponse:
-    return _no_store(status_body(await _membership(db)))
+    return _no_store(status_body(await _membership(db), await _hub_detail(db)))
 
 
 async def _check_values(

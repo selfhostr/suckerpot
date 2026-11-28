@@ -12,10 +12,11 @@ from datetime import UTC, datetime, timedelta
 import pytest
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
+from suckerpot_netproto import sign
 
 from ingest.abuse.selfterms import TermsCache, learn, parse_self_address
 from ingest.network import cli
-from ingest.network.store import SqlStore
+from ingest.network.store import SqlHubEpochs, SqlStore
 from ingest.network.verifier import SqlVerifyStore, StaleFetch, TaskRow
 
 from .helpers import HUB_KEY, HUB_URL
@@ -367,4 +368,58 @@ async def test_status_says_when_a_refused_join_heals_by_itself(
     await store.update(left_day=NOW.date())  # the owner left: never by itself
     doc = await cli.build_status(factory, env, now=NOW)
     assert doc["network"]["membership"]["auto_retry"] is False
+    await clean(engine)
+
+
+async def test_the_hub_epoch_fence_survives_under_the_ingest_grants(
+    engine: AsyncEngine, factory: Factory
+) -> None:
+    """M40: the router's fence is raised, never lowered, and keys no longer pinned are dropped."""
+    a, b, gone = "A" * 43, "B" * 43, "C" * 43
+    async with engine.begin() as conn:
+        await conn.execute(text("DELETE FROM network_hub_epochs"))
+    epochs = SqlHubEpochs(factory)
+    assert await epochs.load() == {}
+    await epochs.save({a: 2, gone: 7}, (a, b, gone))
+    await epochs.save({a: 1, b: 3}, (a, b, gone))  # a lower epoch never replaces a higher one
+    assert await epochs.load() == {a: 2, b: 3, gone: 7}
+    await epochs.save({a: 2, b: 3}, (a, b))  # a release dropped one key
+    assert await epochs.load() == {a: 2, b: 3}
+    async with engine.begin() as conn:
+        await conn.execute(text("DELETE FROM network_hub_epochs"))
+
+
+async def test_the_status_document_names_the_hub_in_use(
+    engine: AsyncEngine, factory: Factory
+) -> None:
+    await clean(engine)
+    env = {
+        **ENV,
+        "NETWORK_HUB_URL": f"{HUB_URL},https://hub2.example.org",
+        "NETWORK_HUB_KEY": f"{HUB_KEY},{sign.node_key(sign.public_key_of(bytes(range(64, 96))))}",
+    }
+    detail = {
+        "hub_router": {
+            "index": 2, "slot": "standby", "host": "hub2.example.org",
+            "hosts": ["hub.example.org", "hub2.example.org"], "epoch": 2, "max_epoch": 2,
+            "switches": 1, "switched_at": "2026-11-28T08:00:00+00:00",
+        }
+    }  # fmt: skip
+    async with engine.begin() as conn:
+        await conn.execute(
+            text(
+                "INSERT INTO enrichment_status (name, detail) VALUES ('network', CAST(:d AS jsonb))"
+            ),
+            {"d": json.dumps(detail)},
+        )
+    doc = await cli.build_status(factory, env, now=NOW)
+    in_use = doc["network"]["hub_in_use"]
+    assert in_use == doc["hub_in_use"]
+    assert in_use == {
+        "slot": "standby", "host": "hub2.example.org", "index": 2, "hubs": 2, "epoch": 2,
+        "max_epoch": 2, "switches": 1, "switched_at": "2026-11-28T08:00:00+00:00",
+    }  # fmt: skip
+    one = {**ENV, "NETWORK_HUB_URL": HUB_URL, "NETWORK_HUB_KEY": HUB_KEY}
+    single = (await cli.build_status(factory, one, now=NOW))["network"]["hub_in_use"]
+    assert single["hubs"] == 1 and single["slot"] is None  # index 2 is not a listed hub here
     await clean(engine)

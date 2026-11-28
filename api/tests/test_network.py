@@ -54,6 +54,7 @@ class FakeDb:
             "eligible_from_day": None, "standing": None, "last_submit_day": None,
             "next_submit_at": None, "last_error_code": None,
         }  # fmt: skip
+        self.hub: Any = None  # the worker's hub_router status detail (M40)
         self.audit: list[Any] = []
         self.commits = 0
         self.statements: list[str] = []
@@ -65,6 +66,8 @@ class FakeDb:
         if sql.startswith("SELECT") and "FROM network_membership" in sql:
             assert "privkey" not in sql, "the API never selects the key column"
             return Rows([SimpleNamespace(**self.m)])
+        if "FROM enrichment_status WHERE name = 'network'" in sql:
+            return Rows([] if self.hub is None else [(self.hub,)])
         if sql.startswith("UPDATE network_membership SET desired = 'member'"):
             assert self.m["desired"] == "off"
             self.m.update(desired="member", pseudonym=p["p"], country=p["c"], show_country=p["s"])
@@ -169,7 +172,29 @@ def test_status_is_open_to_a_viewer_and_never_404(rig: Any) -> None:
         "pseudonym": None, "country": None, "show_country": False, "fingerprint": None,
         "enrolled_day": None, "eligible_from_day": None, "standing": None,
         "last_submit_day": None, "next_submit_at": None, "last_error_code": None, "waiting": None,
+        "hub": None,
     }  # fmt: skip
+
+
+def test_status_names_the_hub_in_use(rig: Any) -> None:
+    """M40: the worker's router state, checked field by field before it reaches the page."""
+    rig.db.hub = {
+        "index": 2, "slot": "standby", "host": "hub2.example.org",
+        "hosts": ["hub.example.org", "hub2.example.org"], "epoch": 3, "max_epoch": 3,
+        "switches": 1, "switched_at": "2026-11-28T09:15:00+00:00",
+    }  # fmt: skip
+    body = rig.client("viewer").get("/api/v1/network/status").json()
+    assert body["hub"] == {
+        "slot": "standby", "host": "hub2.example.org", "hubs": 2, "epoch": 3,
+        "switched_at": "2026-11-28T09:15:00+00:00",
+    }  # fmt: skip
+    rig.db.hub = {"slot": "primary", "host": "evil\x1b.example.org", "hosts": ["x y"],
+                  "epoch": True, "switched_at": "yesterday"}  # fmt: skip
+    body = rig.client().get("/api/v1/network/status").json()
+    assert body["hub"] == {"slot": None, "host": None, "hubs": 0, "epoch": 0, "switched_at": None}
+    rig.db.hub = {"slot": None, "host": None, "hosts": ["hub.example.org", "hub2.example.org"],
+                  "epoch": 2, "switched_at": None}  # fmt: skip
+    assert rig.client().get("/api/v1/network/status").json()["hub"]["hubs"] == 2
 
 
 def test_status_reports_env_off_and_waiting_reasons(

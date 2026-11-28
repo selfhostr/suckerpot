@@ -43,7 +43,7 @@ from ingest.network import BatchBuilder, NetworkSettings, NetworkWorker
 from ingest.network.feed import FeedWorker, SqlFeedStore
 from ingest.network.feed_client import FeedSettings
 from ingest.network.source import SqlSource
-from ingest.network.store import SqlStore
+from ingest.network.store import SqlHubEpochs, SqlStore
 from ingest.network.verifier import SqlVerifyStore
 from ingest.replies import ReplyWorker
 from ingest.reports import ReportWorker
@@ -88,7 +88,7 @@ def build_network_worker(features: FeatureSettings, factory: Any) -> NetworkWork
 
     return NetworkWorker(
         features, network, SqlStore(factory), terms, builder, box=load_secret_box(),
-        verify_store=SqlVerifyStore(factory), learn=learn,
+        verify_store=SqlVerifyStore(factory), learn=learn, epochs=SqlHubEpochs(factory),
     )  # fmt: skip
 
 

@@ -38,6 +38,19 @@ export interface NetworkStatus {
   next_submit_at: string | null
   last_error_code: string | null
   waiting: NetworkWaiting | null
+  /** Which listed hub the node uses (M40). Null until the network worker published it. */
+  hub?: NetworkHubInUse | null
+}
+
+export interface NetworkHubInUse {
+  /** "primary" (the first listed hub) or "standby"; null while no listed hub is active. */
+  slot: "primary" | "standby" | null
+  host: string | null
+  /** How many hubs this node knows. With one, the page shows nothing about it. */
+  hubs: number
+  epoch: number
+  /** The last change of hub since ingest started, or null. */
+  switched_at: string | null
 }
 
 export interface NetworkTotals {

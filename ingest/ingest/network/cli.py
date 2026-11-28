@@ -27,6 +27,9 @@ addresses (design M32 section 10).
                       "country": str|null, "show_country": bool,
                       "profile_synced": bool},   # the hub has the name and country shown here
        "hub_contact": {"last_at": "<UTC>"|null, "age_hours": float|null},
+       "hub_in_use": {"slot": "primary|standby"|null, "host": str|null, "index": int|null,
+                      "hubs": int, "epoch": int, "max_epoch": int, "switches": int,
+                      "switched_at": "<UTC>"|null}|null,   # M40: null until the worker ran
        "own_address": {"state": "manual|learned|waiting", "waiting_days": int|null},
        "sent": [{"day", "status", "sources", "links", "c2", "files"}],   # newest first, <= 7
        "verify_reveals": {"enabled": bool, "last_7_days": int},
@@ -36,7 +39,8 @@ addresses (design M32 section 10).
                        "needed_discordant", "seen_reported", "seen_control", "lo", "hi",
                        "line"}|null}   # M38: null until an attack-source report was sent
 
-Flat keys for status.sh repeat ``country``, ``show_country`` and ``profile_synced``.
+Flat keys for status.sh repeat ``country``, ``show_country``, ``profile_synced`` and
+``hub_in_use``.
 
 ``update [--pseudonym NAME | --no-pseudonym] [--country CC | --no-country]
 [--show-country | --hide-country]`` changes the node name and the country of a node that is a
@@ -60,6 +64,7 @@ import sys
 from collections.abc import Mapping, Sequence
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
+from urllib.parse import urlsplit
 
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -166,6 +171,36 @@ async def report_effect(session: AsyncSession, moment: datetime) -> dict[str, An
     return {**status_json(effect), "line": status_line(effect)}
 
 
+def hub_in_use(detail: Mapping[str, Any], settings: NetworkSettings) -> dict[str, Any] | None:
+    """Which hub the worker uses (M40), from its status row. None when the worker has not
+    published it yet (an older ingest, the network off, no hub). Values are checked, not trusted
+    blindly: the row is written by ingest, but this output is printed on the host."""
+    raw = detail.get("hub_router")
+    if not settings.hub_configured or not isinstance(raw, Mapping):
+        return None
+
+    def num(key: str) -> int:
+        value = raw.get(key)
+        return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else 0
+
+    hosts = [h.lower() for h in (urlsplit(u).hostname or "" for u in settings.hub_urls)]
+    raw_index = raw.get("index")
+    index: int | None = None
+    if isinstance(raw_index, int) and not isinstance(raw_index, bool):
+        index = raw_index if 1 <= raw_index <= len(hosts) else None
+    switched = _parse_iso(raw.get("switched_at"))
+    return {
+        "slot": None if index is None else ("primary" if index == 1 else "standby"),
+        "host": None if index is None else hosts[index - 1],
+        "index": index,
+        "hubs": len(hosts),
+        "epoch": num("epoch"),
+        "max_epoch": num("max_epoch"),
+        "switches": num("switches"),
+        "switched_at": _iso(switched),
+    }
+
+
 async def build_status(
     factory: async_sessionmaker[AsyncSession],
     env: Mapping[str, str],
@@ -230,6 +265,7 @@ async def build_status(
     if own == "waiting" and member and m.enrolled_day is not None:
         waiting_days = max(0, (moment.date() - m.enrolled_day).days)
 
+    in_use = hub_in_use(detail, settings)
     differs = key_differs_from_release(settings) if settings.hub_configured else False
     warnings: list[str] = []
     errors: list[str] = []
@@ -324,6 +360,7 @@ async def build_status(
                 "last_at": _iso(last_contact),
                 "age_hours": None if age_h is None else round(age_h, 1),
             },
+            "hub_in_use": in_use,
             "own_address": {"state": own, "waiting_days": waiting_days},
             "sent": sent,
             "verify_reveals": {
@@ -364,6 +401,7 @@ async def build_status(
         country=m.country.strip() if m.country else None,
         show_country=bool(m.show_country),
         profile_synced=synced,
+        hub_in_use=in_use,
         sessions_24h={r.sensor: int(r.n) for r in sensors},
         report_effect=effect,
     )

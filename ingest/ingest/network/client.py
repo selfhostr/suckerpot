@@ -184,7 +184,9 @@ class HubClient:
             self.settings.hub_keys, info.hub_key
         ):
             return None
-        return HubView(active=(info.role or "active") == "active", epoch=info.epoch or 0)
+        return HubView(
+            active=(info.role or "active") == "active", epoch=info.epoch or 0, key=info.hub_key
+        )
 
     async def _exchange(
         self,

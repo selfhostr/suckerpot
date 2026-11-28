@@ -159,7 +159,8 @@ DECLARE
                   'outcome_rollup_monthly', 'network_membership',
                   'network_submissions', 'network_targets', 'network_summary',
                   'network_feed_state', 'network_feed_entries',
-                  'network_verify_tasks', 'pipeline_state', 'trap_state']
+                  'network_verify_tasks', 'pipeline_state', 'trap_state',
+                  'network_hub_epochs']
         ) AS c WHERE to_regclass('public.' || c) IS NOT NULL
     );
 BEGIN
@@ -397,6 +398,10 @@ BEGIN
         -- M37: the trap pack worker records the last verified bundle (one row).
         EXECUTE format('GRANT SELECT, INSERT, UPDATE ON trap_state TO %I', r);
     END IF;
+    IF to_regclass('public.network_hub_epochs') IS NOT NULL THEN
+        -- M40: the network worker keeps the hub epoch fence (one row per pinned hub key).
+        EXECUTE format('GRANT SELECT, INSERT, UPDATE, DELETE ON network_hub_epochs TO %I', r);
+    END IF;
     IF to_regclass('public.report_effect_pairs') IS NOT NULL THEN
         -- M38 P2: the effect worker owns the pairs, the unmatched count, the observation days and
         -- the holdout. Pairs are never deleted (a trigger freezes their outcomes); the addresses
@@ -487,7 +492,8 @@ DECLARE
                   'outcome_rollup_monthly', 'network_membership',
                   'network_submissions', 'network_targets', 'network_summary',
                   'network_feed_state', 'network_feed_entries',
-                  'network_verify_tasks', 'pipeline_state', 'trap_state']
+                  'network_verify_tasks', 'pipeline_state', 'trap_state',
+                  'network_hub_epochs']
         ) AS c WHERE to_regclass('public.' || c) IS NOT NULL
     );
 BEGIN
