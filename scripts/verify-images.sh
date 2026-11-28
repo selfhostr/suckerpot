@@ -13,6 +13,13 @@
 # manifest does not list, is refused (exit 7) before anything is pulled.
 # --only restricts the check (and the pull) to the listed image names, e.g. "api".
 #
+# A split node (M39, SUCKERPOT_ROLE in .env) runs part of the images on each host, so each host
+# verifies and pulls only its own: a sensors host the twelve sensor images and hubproxy (the image
+# of the sensorlink relay), a core every image except the sensor ones. A sensors host takes every
+# sensor image, not only the enabled ones: the switches come from the core's export and can change
+# with the next import, and a sensor turned on later must still start from a verified image. One
+# host (role all, the default) verifies every image, as before. An explicit --only list wins.
+#
 # The version comes from the argument, then SUCKERPOT_VERSION (environment or .env). The registry
 # prefix comes from SUCKERPOT_IMAGE_PREFIX (same lookup, default ghcr.io/selfhostr/suckerpot); the
 # GitHub repository whose workflow must have signed the images is taken from that prefix
@@ -57,11 +64,26 @@ while [ $# -gt 0 ]; do
     *) break ;;
   esac
 done
+role=$(get SUCKERPOT_ROLE all)
+case $role in all | core | sensors) ;; *) die "SUCKERPOT_ROLE must be all, core or sensors (it is '$role')" ;; esac
 if [ -n "$only" ]; then
   for name in $only; do
     case " $IMAGES " in *" $name "*) ;; *) die "unknown image name: $name" ;; esac
   done
   IMAGES=$only
+else
+  # The images of this host's role (see the header). The order of IMAGES is kept.
+  role_images=""
+  for name in $IMAGES; do
+    case $role:$name in
+      all:* | sensors:sensor-* | sensors:hubproxy) ;;
+      core:sensor-*) continue ;;
+      core:*) ;;
+      *) continue ;;
+    esac
+    role_images="${role_images:+$role_images }$name"
+  done
+  IMAGES=$role_images
 fi
 
 version=${1:-$(get SUCKERPOT_VERSION '')}
@@ -82,6 +104,9 @@ fi
 if [ "$ships_hubproxy" = 0 ]; then
   if [ "$(get SUCKERPOT_STACK_MODE full)" = participant ]; then
     die "$version has no hubproxy image; a participant install needs a release from v0.6.0 on"
+  fi
+  if [ "$role" = sensors ] && [ -z "$only" ]; then
+    die "$version has no hubproxy image; a sensors host needs it for the sensorlink relay"
   fi
   case " $IMAGES " in
     *" hubproxy "*)
@@ -109,6 +134,7 @@ outlog=$(mktemp)
 trap 'rm -f "$errlog" "$outlog"' EXIT
 
 echo "verify-images: $version, signer github.com/$repo release workflow"
+[ "$role" = all ] || [ -n "$only" ] || echo "verify-images: role $role, only the images this host runs"
 fail=0
 mismatch=0
 for image in $IMAGES; do
