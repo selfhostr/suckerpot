@@ -34,6 +34,11 @@ from suckerpot_db.roles import apply_roles
 pytestmark = pytest.mark.integration
 
 DB_DIR = Path(os.environ.get("DB_DIR", Path(__file__).resolve().parents[1]))
+# The newest revision (the chain is linear, test_migration_chain checks it): a later migration
+# must not break this test.
+HEAD = max(
+    p.name[:4] for p in (DB_DIR / "migrations" / "versions").glob("[0-9][0-9][0-9][0-9]_*.py")
+)
 ENV: dict[str, str] = {
     **os.environ,
     "POSTGRES_INGEST_USER": os.environ.get("POSTGRES_INGEST_USER", "suckerpot_ingest"),
@@ -970,7 +975,7 @@ async def test_the_downgrade_refuses_while_groups_exist_and_round_trips_otherwis
     refused = _alembic("downgrade", "0033", check=False)
     assert refused.returncode != 0 and "downgrade refused" in refused.stderr
     async with owner.connect() as conn:
-        assert await conn.scalar(text("SELECT version_num FROM alembic_version")) == "0042"
+        assert await conn.scalar(text("SELECT version_num FROM alembic_version")) == HEAD
         assert await conn.scalar(text("SELECT count(*) FROM sessions WHERE kind = 'burst'")) == 1
 
     async with owner.begin() as conn:
@@ -1005,7 +1010,7 @@ async def test_the_downgrade_refuses_while_groups_exist_and_round_trips_otherwis
     fresh = create_async_engine(database_url_from_env(ENV))  # no statement cached before the change
     try:
         async with fresh.connect() as conn:
-            assert await conn.scalar(text("SELECT version_num FROM alembic_version")) == "0042"
+            assert await conn.scalar(text("SELECT version_num FROM alembic_version")) == HEAD
             kept = (await conn.execute(text("SELECT kind, connections FROM sessions"))).one()
             assert tuple(kept) == ("session", 1)  # existing rows get the defaults
         await seed(fresh, plain_rows(25, "n"))
