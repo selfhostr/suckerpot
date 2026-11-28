@@ -262,6 +262,10 @@ trap-import bundle sig: _need-project
     [ -f "$bundle" ] && [ -f "$sig" ] || { echo "usage: just trap-import traps.json traps.json.minisig" >&2; exit 2; }
     [ "$(stat -c %s "$bundle")" -le 1048576 ] || { echo "the bundle is larger than 1 MiB" >&2; exit 1; }
     [ "$(stat -c %s "$sig")" -le 4096 ] || { echo "the signature file is larger than 4 KiB" >&2; exit 1; }
+    # The sensors host of a split node (M39) has no ingest: the web sensor's own code checks the
+    # bundle there, in its image, with no network (scripts/split.sh traps-import).
+    . scripts/lib/env.sh
+    if [ "$(node_role)" = sensors ]; then exec bash scripts/split.sh traps-import "$bundle" "$sig"; fi
     # Ingest checks the signature (pack key), the seq and every pack, exactly as for a download.
     dc exec -T ingest python -m ingest.trappacks import --sig-b64 "$(base64 -w0 < "$sig")" < "$bundle"
 

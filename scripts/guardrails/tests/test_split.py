@@ -682,3 +682,181 @@ def test_core_status_flags_a_missing_corelink(sandbox: Sandbox) -> None:
     assert "corelink is not running" in out
     rc, out = _status_run(st, "core", HEALTHY_PS + "corelink running healthy\n")
     assert "corelink" not in out
+
+
+# --- Trap packs on the sensors host (split.sh traps-export / traps-import) ---------------------
+
+# Wraps the sandbox's fake docker: ingest serves the core's bundle from $SHIM_DIR, and the check in
+# the web sensor image answers $SHIM_TRAP_OUT.
+TRAPS_DOCKER = r"""#!/bin/sh
+case "$*" in
+  "compose exec -T ingest cat /traps/active.json"|"compose exec -T ingest cat /traps/active.json.minisig")
+    echo "docker $*" >> "$SHIM_LOG"
+    cat "$SHIM_DIR/core-traps/${6#/traps/}" 2>/dev/null
+    exit 0 ;;
+  "run "*TRAP_SIG_B64*)
+    echo "docker $*" >> "$SHIM_LOG"
+    cat > "$SHIM_DIR/trap-stdin"
+    echo "${SHIM_TRAP_OUT:-}"
+    exit 0 ;;
+esac
+exec "$(dirname "$0")/docker.real" "$@"
+"""
+BUNDLE = b'{"schema":"suckerpot-traps/1","seq":12,"packs":[]}'
+SIG = "untrusted comment: test\nRUQAAAAAAAAAAA==\ntrusted comment: suckerpot-traps seq=12\nAAAA\n"
+
+
+def _traps_shim(sandbox: Sandbox, core_bundle: bool = True) -> None:
+    (sandbox.shim / "docker").rename(sandbox.shim / "docker.real")
+    path = sandbox.shim / "docker"
+    path.write_text(TRAPS_DOCKER)
+    path.chmod(0o755)
+    if core_bundle:
+        d = sandbox.shim / "core-traps"
+        d.mkdir()
+        (d / "active.json").write_bytes(BUNDLE)
+        (d / "active.json.minisig").write_text(SIG)
+
+
+def test_export_carries_the_cores_verified_trap_bundle(sandbox: Sandbox) -> None:
+    _traps_shim(sandbox)
+    out, proc = _exported(sandbox)
+    assert proc.returncode == 0, proc.stderr
+    bundle = Path(f"{out}.traps.json")
+    sig = Path(f"{out}.traps.json.minisig")
+    # The bytes ingest verified, unchanged; mode 0600 like the export.
+    assert bundle.read_bytes() == BUNDLE
+    assert sig.read_text() == SIG
+    for p in (bundle, sig):
+        assert stat.S_IMODE(p.stat().st_mode) == 0o600
+    assert f"scp {out} {bundle} {sig} " in proc.stdout
+    assert not list(sandbox.root.glob(".split-traps.*"))
+
+
+def test_export_without_a_trap_bundle_says_the_image_packs_run(sandbox: Sandbox) -> None:
+    _traps_shim(sandbox, core_bundle=False)
+    out, proc = _exported(sandbox)
+    assert proc.returncode == 0, proc.stderr
+    assert not Path(f"{out}.traps.json").exists()
+    assert "runs the packs its image ships with" in proc.stdout
+    assert not list(sandbox.root.glob(".split-traps.*"))
+
+
+def test_export_carries_a_trap_pack_key_override_and_import_takes_it(
+    sandbox: Sandbox, tmp_path: Path
+) -> None:
+    """The pack PUBLIC key: the sensors host's web sensor verifies with it."""
+    key = "RWQpublictrapkeyAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    sandbox.write_env(
+        _core_env()
+        + f"TRAP_PACK_KEY={key}\nSUCKERPOT_ROLE=core\nSENSORS_LINK_BIND=192.0.2.1\n"
+        + "COMPOSE_FILE=docker-compose.yml:docker-compose.core.yml\n"
+    )
+    out = sandbox.root / "sp-sensors.env"
+    assert sandbox.run("scripts/split.sh", "export", str(out)).returncode == 0
+    assert _env(out)["TRAP_PACK_KEY"] == key
+    exported = tmp_path / "sp-sensors.env"
+    exported.write_bytes(out.read_bytes())
+    (sandbox.root / ".env").unlink()
+    proc = sandbox.run("scripts/split.sh", "import", str(exported))
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert _env(sandbox.root / ".env")["TRAP_PACK_KEY"] == key
+
+
+def test_import_points_at_the_trap_bundle_that_came_along(sandbox: Sandbox, tmp_path: Path) -> None:
+    _traps_shim(sandbox)
+    out, proc = _exported(sandbox)
+    assert proc.returncode == 0, proc.stderr
+    for suffix in ("", ".traps.json", ".traps.json.minisig"):
+        (tmp_path / f"sp-sensors.env{suffix}").write_bytes(Path(f"{out}{suffix}").read_bytes())
+    (sandbox.root / ".env").unlink()
+    proc = sandbox.run("scripts/split.sh", "import", str(tmp_path / "sp-sensors.env"))
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert f"split.sh traps-import {tmp_path}/sp-sensors.env.traps.json" in proc.stdout
+
+
+def test_traps_export_runs_on_the_core_only(sandbox: Sandbox) -> None:
+    sandbox.write_env(_core_env())
+    proc = sandbox.run("scripts/split.sh", "traps-export", str(sandbox.root / "t.json"))
+    assert proc.returncode != 0 and "core" in proc.stderr
+
+
+def _sensors_host(sandbox: Sandbox, tmp_path: Path, extra: str = "") -> tuple[Path, Path]:
+    _traps_shim(sandbox, core_bundle=False)
+    sandbox.write_env(SENSORS_HOST_ENV + extra)
+    sandbox.env["SHIM_EXISTING_VOLUMES"] = "demo_trap-packs"
+    bundle = tmp_path / "traps.json"
+    bundle.write_bytes(BUNDLE)
+    sig = tmp_path / "traps.json.minisig"
+    sig.write_text(SIG)
+    return bundle, sig
+
+
+def test_traps_import_checks_in_the_web_sensor_image_with_no_network(
+    sandbox: Sandbox, tmp_path: Path
+) -> None:
+    bundle, _sig = _sensors_host(sandbox, tmp_path)
+    sandbox.env["SHIM_TRAP_OUT"] = '{"ok": true, "packs": 3, "seq": 12}'
+    proc = sandbox.run("scripts/split.sh", "traps-import", str(bundle))
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "seq 12 (3 packs) checked and installed" in proc.stdout
+    run = next(
+        c for c in sandbox.docker_calls() if c.startswith("docker run ") and "TRAP_SIG_B64" in c
+    )
+    for part in (
+        "--network none",
+        "--read-only",
+        "--cap-drop ALL",
+        "--user 10001:10001",
+        "-v demo_trap-packs:/traps ",
+        "local/demo-sensor-web:v0.8.0 python -I -c",
+    ):
+        assert part in run
+    # The bundle goes on stdin, unchanged.
+    assert (sandbox.shim / "trap-stdin").read_bytes() == BUNDLE
+
+
+@pytest.mark.parametrize(
+    ("answer", "message"),
+    [
+        (
+            '{"error": "older", "installed": 14, "ok": false, "seq": 12}',
+            "older than the one installed",
+        ),
+        ('{"error": "wrong_key", "ok": false}', "does not verify"),
+        ('{"error": "no_key", "ok": false}', "no trap pack public key"),
+        ("", "could not run"),
+    ],
+)
+def test_traps_import_refusals_say_why(
+    sandbox: Sandbox, tmp_path: Path, answer: str, message: str
+) -> None:
+    bundle, sig = _sensors_host(sandbox, tmp_path)
+    sandbox.env["SHIM_TRAP_OUT"] = answer
+    proc = sandbox.run("scripts/split.sh", "traps-import", str(bundle), str(sig))
+    assert proc.returncode != 0
+    assert message in proc.stderr
+
+
+def test_traps_import_refuses_before_running_anything(sandbox: Sandbox, tmp_path: Path) -> None:
+    bundle, sig = _sensors_host(sandbox, tmp_path)
+    bundle.write_bytes(b"x" * (1024 * 1024 + 1))
+    assert (
+        "larger than 1 MiB" in sandbox.run("scripts/split.sh", "traps-import", str(bundle)).stderr
+    )
+    bundle.write_bytes(BUNDLE)
+    sig.unlink()
+    assert "must both exist" in sandbox.run("scripts/split.sh", "traps-import", str(bundle)).stderr
+    sig.write_text(SIG)
+    sandbox.write_env(SENSORS_HOST_ENV + "SENSOR_WEB=0\n")
+    assert "SENSOR_WEB=0" in sandbox.run("scripts/split.sh", "traps-import", str(bundle)).stderr
+    sandbox.write_env(_core_env())
+    assert "sensors host" in sandbox.run("scripts/split.sh", "traps-import", str(bundle)).stderr
+    assert not [c for c in sandbox.docker_calls() if "TRAP_SIG_B64" in c]
+
+
+def test_just_trap_import_goes_through_split_on_a_sensors_host() -> None:
+    text = (ROOT / "justfile").read_text()
+    recipe = text[text.index("trap-import bundle sig:") :].split("\n\n", 1)[0]
+    assert 'exec bash scripts/split.sh traps-import "$bundle" "$sig"' in recipe
+    assert recipe.index("traps-import") < recipe.index("dc exec -T ingest")

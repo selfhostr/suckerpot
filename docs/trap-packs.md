@@ -297,6 +297,10 @@ just trap-import traps.json traps.json.minisig
 
 The same checks apply: signature, `seq` and every pack. An imported bundle stays when `TRAP_PACKS_REMOTE=false`.
 
+### A node split across two hosts
+
+On a [split node](deployment.md#split-across-two-hosts), ingest on the core downloads and checks the bundle, but the web sensor runs on the sensors host, which has no ingest and no route out. Carry the core's bundle over with `./scripts/split.sh traps-export traps.json` on the core and `./scripts/split.sh traps-import traps.json` on the sensors host (`split.sh export` also writes it next to the export file). The sensors host checks the copy with the web sensor's own code, in its image, with no network, and the sensor checks it again when it loads it, so the sensors host needs neither the signing key nor a route. On a sensors host, `just trap-import traps.json traps.json.minisig` does the same. Until you do, the web sensor there runs the packs its image ships with.
+
 ### The pack key (owner)
 
 `ingest/tools/trap_packs.py keygen --out <file>` creates a key pair: it prints the `TRAP_PACK_KEY=RW...` line for `config/network-defaults.env` and writes the secret key file (mode 0600). Put the content of that file into the secret `TRAP_PACK_SECRET_KEY` of the GitHub environment `trap-packs`, and nowhere else. The public key reaches nodes with the next release, which the release manifest covers. Until then, `TRAP_PACK_KEY` is empty and the workflow refuses to sign.

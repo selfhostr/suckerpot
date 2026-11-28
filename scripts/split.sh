@@ -9,6 +9,10 @@
 #   scripts/split.sh link-init [--force]              core: make the TLS certificate of the link
 #   scripts/split.sh export FILE [--force]            core: write what the sensors host needs
 #   scripts/split.sh import FILE                      sensors host: build .env from that file
+#   scripts/split.sh traps-export FILE [--force]      core: copy its verified trap pack bundle to
+#                                                     FILE and FILE.minisig (export does it too)
+#   scripts/split.sh traps-import FILE [SIG]          sensors host: check that bundle and load it
+#                                                     into the web sensor (also: just trap-import)
 #   scripts/split.sh show                             the role and the link settings (no secret)
 #
 # Nothing here ever prints a secret: values go from .env to a file (mode 0600) and back, never to
@@ -27,6 +31,12 @@ LINK_VARS=(SUCKERPOT_ROLE SENSORS_LINK_HOST SENSORS_LINK_PORT SENSORS_LINK_CA)
 NODE_VARS=(COMPOSE_PROJECT_NAME SUCKERPOT_VOLUME_PREFIX SUCKERPOT_INSTALL_MODE SUCKERPOT_IMAGE_PREFIX SUCKERPOT_VERSION)
 # Never exported, whatever a sensor block of the compose file references.
 SECRET_NAME_RE='(PASSWORD|SECRET|_KEY|TOKEN|HASH)'
+# Public values that look like secrets by name: the trap pack PUBLIC key (M37). The web sensor of the
+# sensors host checks downloaded packs with it, so an override in the core's .env goes along.
+PUBLIC_VARS=(TRAP_PACK_KEY)
+# The trap pack bundle (M37) is at most 1 MiB, its minisign signature at most 1 KiB.
+TRAP_MAX_BYTES=1048576
+TRAP_MAX_SIG=1024
 
 # The variables the sensor services of docker-compose.yml read (switches, ports, banners, limits),
 # minus anything that looks like a secret and the build metadata.
@@ -41,7 +51,7 @@ sensor_settings() {
 
 # Allowed names in an export file, one per line.
 allowed_names() {
-  printf '%s\n' "${LINK_VARS[@]}" "${NODE_VARS[@]}"
+  printf '%s\n' "${LINK_VARS[@]}" "${NODE_VARS[@]}" "${PUBLIC_VARS[@]}"
   sensor_settings
   local s
   for s in "${SENSORS[@]}"; do sensor_password_var "$s"; echo; done
@@ -136,14 +146,15 @@ cmd_role() {
   esac
 }
 
-# The image of the redis service, as docker-compose.yml names it.
-redis_image() {
+# The image of a service (redis, sensor-web...), as docker-compose.yml names it.
+node_image() {
   local prefix version project
   project=$(env_get COMPOSE_PROJECT_NAME unset)
   prefix=$(env_get SUCKERPOT_IMAGE_PREFIX "local/$project")
   version=$(env_get SUCKERPOT_VERSION dev)
-  engine_image "$prefix-redis:$version"
+  engine_image "$prefix-$1:$version"
 }
+redis_image() { node_image redis; }
 
 cmd_link_init() {
   local force=0 image out name b64 n=0
@@ -202,6 +213,7 @@ cmd_export() {
     [ -n "$(env_get "$name")" ] || die "$name is missing: run ./scripts/split.sh link-init first"
   done
   [ ! -e "$file" ] || [ "$force" = 1 ] || die "$file exists (--force replaces it)"
+  [ ! -e "$file.traps.json" ] || [ "$force" = 1 ] || die "$file.traps.json exists (--force replaces it)"
   caller_umask=$(umask)
   umask 077
   # A fresh name next to the target (never a fixed FILE.tmp another user could have planted).
@@ -216,7 +228,7 @@ cmd_export() {
     echo "SENSORS_LINK_HOST=$(env_get SENSORS_LINK_BIND)"
     echo "SENSORS_LINK_PORT=$(env_get SENSORS_LINK_PORT 6379)"
     echo "SENSORS_LINK_CA=$(env_get SENSORS_LINK_CA)"
-    for name in "${NODE_VARS[@]}"; do
+    for name in "${NODE_VARS[@]}" "${PUBLIC_VARS[@]}"; do
       value=$(env_get "$name")
       [ -z "$value" ] || echo "$name=$value"
     done
@@ -241,8 +253,104 @@ cmd_export() {
   n=$(grep -c '^[A-Z]' "$file" || true)
   names=$(grep -c '^REDIS_SENSOR_' "$file" || true)
   echo "Wrote $file (mode 0600): $n settings, of which $names sensor passwords. No other secret of this node is in it."
-  echo "Copy it to the sensors host over SSH (for example: scp $file <admin>@<sensors host>:suckerpot/),"
-  echo "never through a chat, a mail or a shared folder. Then delete it here: rm $file"
+  local copies=$file
+  if traps_copy "$file.traps.json" "$force"; then
+    copies="$file $file.traps.json $file.traps.json.minisig"
+    echo "Wrote $file.traps.json and its signature: the core's verified trap packs, for the web sensor there."
+  fi
+  echo "Copy it to the sensors host over SSH (for example: scp $copies <admin>@<sensors host>:suckerpot/),"
+  echo "never through a chat, a mail or a shared folder. Then delete it here: rm $copies"
+}
+
+# traps_copy FILE FORCE (core): copies the trap pack bundle that ingest verified and installed on
+# this core (the trap-packs volume: active.json and its minisign signature) to FILE and
+# FILE.minisig, unchanged. Returns 3, with a note, when the core has none (no TRAP_PACK_KEY, or
+# nothing downloaded or imported yet): the sensors host then runs the packs of its image.
+traps_copy() {
+  local file=$1 force=$2 tmp tmpsig size
+  if [ "$force" != 1 ] && { [ -e "$file" ] || [ -e "$file.minisig" ]; }; then
+    die "$file or $file.minisig exists (--force replaces them)"
+  fi
+  tmp=$(mktemp "$(dirname "$file")/.split-traps.XXXXXX") || die "cannot write next to $file"
+  tmpsig=$(mktemp "$(dirname "$file")/.split-traps.XXXXXX") || { rm -f "$tmp"; die "cannot write next to $file"; }
+  # The volume is ingest's (read-write there): read the two files through it, never a path of the
+  # host. Nothing is printed.
+  if ! dc exec -T ingest cat /traps/active.json > "$tmp" 2> /dev/null \
+    || ! dc exec -T ingest cat /traps/active.json.minisig > "$tmpsig" 2> /dev/null \
+    || [ ! -s "$tmp" ] || [ ! -s "$tmpsig" ]; then
+    rm -f "$tmp" "$tmpsig"
+    echo "No trap pack bundle on this core (no TRAP_PACK_KEY, nothing downloaded or imported yet, or ingest is not running):"
+    echo "the web sensor on the sensors host runs the packs its image ships with."
+    return 3
+  fi
+  size=$(wc -c < "$tmp")
+  if [ "$size" -gt "$TRAP_MAX_BYTES" ] || [ "$(wc -c < "$tmpsig")" -gt "$TRAP_MAX_SIG" ]; then
+    rm -f "$tmp" "$tmpsig"
+    die "the trap pack bundle on this core is larger than a bundle can be; it was not copied"
+  fi
+  chmod 600 "$tmp" "$tmpsig"
+  mv -f "$tmpsig" "$file.minisig"
+  mv -f "$tmp" "$file"
+  return 0
+}
+
+cmd_traps_export() {
+  local file=${1:-} force=0 rc=0
+  [ -n "$file" ] || die "usage: split.sh traps-export FILE [--force]"
+  [ "${2:-}" != --force ] || force=1
+  need_env
+  [ "$(node_role)" = core ] || die "traps-export runs on the core (SUCKERPOT_ROLE=core); on one host the web sensor reads the bundle itself"
+  traps_copy "$file" "$force" || rc=$?
+  [ "$rc" = 0 ] || exit "$rc"
+  echo "Wrote $file and $file.minisig: the trap pack bundle this core verified (public, signed data)."
+  echo "Copy both to the sensors host (scp $file $file.minisig <admin>@<sensors host>:suckerpot/),"
+  echo "then run there: ./scripts/split.sh traps-import $(basename "$file")"
+}
+
+# cmd_traps_import FILE [SIG] (sensors host): checks a bundle with the web sensor's own code, in its
+# image, with no network, and installs it on the trap-packs volume. The sensor reloads it within
+# 30 s and checks the signature again. Needs no secret: only the release's public pack key.
+cmd_traps_import() {
+  local file=${1:-} sig=${2:-} image volume out err code seq packs
+  [ -n "$file" ] || die "usage: split.sh traps-import FILE [SIG] (SIG defaults to FILE.minisig)"
+  sig=${sig:-$file.minisig}
+  need_env
+  [ "$(node_role)" = sensors ] || die "traps-import runs on the sensors host of a split node; on a core or one host, use just trap-import"
+  [ -f "$file" ] && [ -f "$sig" ] || die "$file and $sig must both exist (the bundle and its signature)"
+  [ "$(wc -c < "$file")" -le "$TRAP_MAX_BYTES" ] || die "$file is larger than 1 MiB: not a trap pack bundle"
+  [ "$(wc -c < "$sig")" -le "$TRAP_MAX_SIG" ] || die "$sig is larger than 1 KiB: not a minisign signature"
+  [ "$(env_get SENSOR_WEB 1)" = 1 ] || die "the web sensor is off on this node (SENSOR_WEB=0): trap packs have nothing to load them"
+  image=$(node_image sensor-web)
+  ctr image inspect "$image" > /dev/null 2>&1 || die "the web sensor image $image is not on this host yet (just up first)"
+  volume="$(env_get SUCKERPOT_VOLUME_PREFIX)_trap-packs"
+  ctr volume inspect "$volume" > /dev/null 2>&1 || die "the volume $volume does not exist yet (just up first)"
+  err=$(mktemp)
+  # shellcheck disable=SC2064 # the name is fixed now
+  trap "rm -f '$err'" EXIT
+  out=$(ctr run --rm -i --network none --read-only --cap-drop ALL --security-opt no-new-privileges:true \
+    --user 10001:10001 --tmpfs /tmp:rw,noexec,nosuid,nodev,size=1m \
+    -e TRAP_PACK_KEY="$(env_get TRAP_PACK_KEY)" -e TRAP_SIG_B64="$(base64 -w0 < "$sig")" \
+    -v "$volume:/traps" "$image" python -I -c "$(cat scripts/lib/trap_install.py)" < "$file" 2> "$err") || true
+  out=$(printf '%s\n' "$out" | tail -n 1)
+  if [[ $out == *'"ok": true'* ]]; then
+    seq=$(sed -n 's/.*"seq": \([0-9]\{1,16\}\).*/\1/p' <<< "$out")
+    packs=$(sed -n 's/.*"packs": \([0-9]\{1,4\}\).*/\1/p' <<< "$out")
+    if [[ $out == *'"unchanged": true'* ]]; then
+      echo "This bundle (seq ${seq:-?}, ${packs:-?} packs) is already loaded: nothing to do."
+    else
+      echo "Trap pack bundle seq ${seq:-?} (${packs:-?} packs) checked and installed. The web sensor loads it within 30 s."
+    fi
+    echo "Delete the copies now: rm $file $sig"
+    return 0
+  fi
+  code=$(sed -n 's/.*"error": "\([a-z_]\{1,32\}\)".*/\1/p' <<< "$out")
+  case ${code:-} in
+    no_key) die "this release has no trap pack public key (TRAP_PACK_KEY): downloaded packs are off; the web sensor runs its bundled packs" ;;
+    older) die "the bundle is older than the one installed here: refused (a bundle never goes back)" ;;
+    wrong_key | bad_signature | bad_format | bad_signature_file | wrong_seq) die "the signature does not verify with this release's trap pack key ($code): refused, nothing was changed" ;;
+    "") sed 's/^/  /' "$err" | tail -n 3 >&2; die "the check could not run in the web sensor image; nothing was changed" ;;
+    *) die "the bundle was refused ($code); nothing was changed" ;;
+  esac
 }
 
 cmd_import() {
@@ -306,6 +414,10 @@ cmd_import() {
   bash scripts/check-role.sh || die "the imported settings were refused (see above); fix them on the core and export again"
   echo "This host is now the sensors host of a split node (SUCKERPOT_ROLE=sensors)."
   echo "Delete the file now: rm $file"
+  if [ -f "$file.traps.json" ] && [ -f "$file.traps.json.minisig" ]; then
+    echo "The core's trap packs came along ($file.traps.json): once just up has run, load them with"
+    echo "  ./scripts/split.sh traps-import $file.traps.json"
+  fi
   echo "Next: install the host firewall with --sensors-link $(env_get SENSORS_LINK_HOST):$(env_get SENSORS_LINK_PORT 6379),"
   if [ "$(env_get SUCKERPOT_INSTALL_MODE source)" = images ]; then
     echo "then ./scripts/verify-images.sh --pull $(env_get SUCKERPOT_VERSION) and just up."
@@ -333,6 +445,8 @@ case ${1:-} in
   link-init) shift; cmd_link_init "$@" ;;
   export) shift; cmd_export "$@" ;;
   import) shift; cmd_import "$@" ;;
+  traps-export) shift; cmd_traps_export "$@" ;;
+  traps-import) shift; cmd_traps_import "$@" ;;
   show) shift; cmd_show ;;
   -h | --help | help | "") usage ;;
   *) die "unknown command: $1 (see --help)" ;;
