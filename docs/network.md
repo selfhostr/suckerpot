@@ -295,6 +295,8 @@ What this means for your node:
 - `NETWORK_HUB_URL` may list the hubs in order (`https://hub.example.org,https://hub-standby.example.org`), and `NETWORK_HUB_KEY` holds the public keys of both. Releases ship both (the standby's once it exists), so you set nothing. Your node checks every answer against those keys, whichever hub sends it.
 - Your node talks to the first hub that proves, with its key, that it is the active one. While the hub is down and the standby is not promoted yet, your node waits and retries, as before (`hub_unreachable`). It never sends a batch to a standby.
 - After a promotion your node moves within one cycle (about 15 minutes) and keeps everything: the standby has the same membership, name and history. It goes back to the first hub when that one is active again, after a waiting time that grows if the hub goes up and down.
+- Your node remembers the highest promotion epoch each hub key has shown it, in its database, so a restart does not make it forget a promotion: once it knows an epoch, it checks every listed hub before its first call after a restart, and never talks to an old hub that came back without its fence. With one hub URL nothing changes and nothing is stored.
+- `./scripts/status.sh` (and `--json`, key `hub_in_use`) and the **Your node** card on the Network page show which hub your node uses: the primary or the standby, its host, its epoch, and when it last switched since ingest started. With one hub they show nothing more than before.
 - The feed lists work the same way: your node takes them from the first feed site that serves a valid, signed, not older copy.
 - A participant without a VPN needs the standby's host names in its `hubproxy` allow-list; an update adds them.
 
@@ -330,7 +332,7 @@ The pages are in the **Defend** space. The **Network** entry has two tabs: **Ove
   - a row of figures (active nodes this week, confirmed, reported, taken down, median time to takedown);
   - a weekly chart of confirmed, reported and taken-down targets;
   - a list of recently taken down targets, filtered in the URL by state, kind and "mine";
-  - the **Your node** card: fingerprint, pseudonym (you can edit it), country, date you joined, eligibility, standing, last batch, and **See exactly what was sent**, which shows the stored JSON of your last batch with a copy button;
+  - the **Your node** card: fingerprint, pseudonym (you can edit it), country, date you joined, eligibility, standing, the hub in use (only when your node knows several hubs), last batch, and **See exactly what was sent**, which shows the stored JSON of your last batch with a copy button;
   - the **Leave the network** button.
 
 ### Members
