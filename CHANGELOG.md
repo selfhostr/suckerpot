@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.16.1] - 2026-11-28
+
 ### Added
 
 - Split node: trap packs on the sensors host. `scripts/split.sh traps-export FILE` copies the trap pack bundle the core verified to `FILE` and `FILE.minisig`, and `split.sh export` writes it next to the export file when the core has one. On the sensors host, `split.sh traps-import FILE` (or `just trap-import`) checks it with the web sensor's own code, inside the web sensor image and with no network (signature against the release's public pack key, seq, shape, never older than the installed bundle), then installs it for the web sensor, which checks it again. The sensors host needs no private key and no network access. The export also carries a `TRAP_PACK_KEY` override (a public key). See [Trap packs on the sensors host](docs/deployment.md#trap-packs-on-the-sensors-host).
@@ -1224,7 +1226,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Isolation: four networks with an internal backend, one Redis ACL user per sensor limited to `XADD` on its own stream, least-privilege database roles, no outbound route for the API, non-root read-only containers with all capabilities dropped.
 - The first review of the M1 stack found unbounded stream growth, egress, poison-message and default-credential issues; all were fixed and the second pass passed.
 
-[Unreleased]: https://github.com/selfhostr/suckerpot/compare/v0.16.0...HEAD
+[Unreleased]: https://github.com/selfhostr/suckerpot/compare/v0.16.1...HEAD
+[0.16.1]: https://github.com/selfhostr/suckerpot/compare/v0.16.0...v0.16.1
 [0.16.0]: https://github.com/selfhostr/suckerpot/compare/v0.15.2...v0.16.0
 [0.15.2]: https://github.com/selfhostr/suckerpot/compare/v0.15.1...v0.15.2
 [0.15.1]: https://github.com/selfhostr/suckerpot/compare/v0.15.0...v0.15.1
