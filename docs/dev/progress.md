@@ -446,6 +446,12 @@ Newest entries at the bottom. One entry per milestone or significant step: date,
 - The participant installer asks its questions first (consent, node name, country checked against a local GeoIP database only), then runs alone with a progress bar and a log.
 - The ingest image gets `python -m ingest.network.cli update`, used by `participant.sh set-name` and `set-country`. No API change, no database change and no migration.
 
+## 2026-11-29: v0.16.2 (TimescaleDB extension update)
+
+- One pull request since v0.16.1 (#216). The details are in `CHANGELOG.md`.
+- Found while moving the node to a split core: the database kept the TimescaleDB extension at the version it was created with, so its dump could not be restored on a fresh host. migrate now updates the extension, and restore-db.sh restores dumps made with an older version.
+- No schema migration.
+
 ## 2026-11-28: v0.16.1 (split node and hub fallback follow-ups)
 
 - Three pull requests since v0.16.0 (#212, #213, #214). The details are in `CHANGELOG.md`.

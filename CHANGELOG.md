@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.16.2] - 2026-11-29
+
 ### Fixed
 
 - Database: the TimescaleDB extension now follows the db image. Nothing ran `ALTER EXTENSION timescaledb UPDATE`, so a node kept the extension version it was installed with (for example 2.22.1 on an image that ships 2.31.0), and its dumps could not be restored on a fresh host, for example when moving a node to a split core. The `migrate` service now updates the extension before the migrations when it is older than the image's version: as the first statement of a fresh session, after ending the other sessions of the database, with a lock timeout, retried 3 times. It logs the old and the new version. The update is one transaction: when it fails, nothing is changed and no migration runs. See [The TimescaleDB extension](docs/updates.md#the-timescaledb-extension), which also gives the manual command for v0.16.1 and earlier.
@@ -1232,7 +1234,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Isolation: four networks with an internal backend, one Redis ACL user per sensor limited to `XADD` on its own stream, least-privilege database roles, no outbound route for the API, non-root read-only containers with all capabilities dropped.
 - The first review of the M1 stack found unbounded stream growth, egress, poison-message and default-credential issues; all were fixed and the second pass passed.
 
-[Unreleased]: https://github.com/selfhostr/suckerpot/compare/v0.16.1...HEAD
+[Unreleased]: https://github.com/selfhostr/suckerpot/compare/v0.16.2...HEAD
+[0.16.2]: https://github.com/selfhostr/suckerpot/compare/v0.16.1...v0.16.2
 [0.16.1]: https://github.com/selfhostr/suckerpot/compare/v0.16.0...v0.16.1
 [0.16.0]: https://github.com/selfhostr/suckerpot/compare/v0.15.2...v0.16.0
 [0.15.2]: https://github.com/selfhostr/suckerpot/compare/v0.15.1...v0.15.2
