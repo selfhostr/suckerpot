@@ -13,6 +13,7 @@ background jobs; there is no cron container and no extra service.
 | Refresh policies on the four aggregates | Hourly | Recompute the last 3 days only. The refresh window never reaches dropped chunks. |
 | `suckerpot_indicator_prune` | Hourly | Deletes indicators (with their links and threat-intel answers) not seen for `RETENTION_DAYS`, then enforces `INDICATORS_MAX_ROWS`: the least sighted, oldest single-source indicators go first, and the ceiling is halved while the disk guard is trimming. |
 | `suckerpot_maintenance` | Hourly | Rolls sessions older than `RETENTION_DAYS` (whole UTC days) up into `sessions_daily`, then deletes them. A flood group counts as the connections it stands for (see [Flood groups](#flood-groups)). Prunes `ip_reputation` rows nobody refreshed for the retention window (90 days at least; a known score is kept and used until the worker replaces it) and `enrichment_quota` rows older than 30 days. |
+| `suckerpot_bloom_rebuild` | Every 5 minutes, only after an update from TimescaleDB 2.23 or older | Recompresses one `events` chunk whose bloom filter indexes the old TimescaleDB built (newest first), then turns itself off when none is left. See [Bloom filter indexes](updates.md#bloom-filter-indexes-after-an-update-from-timescaledb-223-or-older). |
 
 The `migrate` service (re)creates all of these after every upgrade from the current
 `RETENTION_DAYS`, so changing the value and re-running `docker compose up -d` applies it.

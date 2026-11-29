@@ -103,6 +103,97 @@ async def test_one_address_cannot_spend_more_than_its_daily_share(
     assert "other.badhost.ru" in asked  # another address is not affected
 
 
+async def test_a_busy_address_does_not_slow_the_candidate_query_down(
+    engine: AsyncEngine, factory: async_sessionmaker[AsyncSession]
+) -> None:
+    # One sender with thousands of single-source indicators, 20 of them already looked up today
+    # (its daily share). The old query counted the share per candidate row over every link of
+    # the address: quadratic, it hit the ingest role's 30 s statement timeout every cycle.
+    busy, n = "198.51.100.9", 8000
+    async with engine.begin() as conn:
+        await conn.execute(
+            text(
+                "INSERT INTO indicators (type, value, role, first_seen, last_seen, sightings) "
+                "SELECT 'domain', 'spray' || g || '.badhost.ru', 'download_host', now(), now(), "
+                "1 + g % 7 FROM generate_series(1, :n) g"
+            ),
+            {"n": n},
+        )
+        await conn.execute(
+            text(
+                "INSERT INTO indicator_sessions "
+                "SELECT id, 's' || id, CAST(:ip AS inet), 'web', now() FROM indicators"
+            ),
+            {"ip": busy},
+        )
+        await conn.execute(
+            text(
+                "INSERT INTO indicator_intel (indicator_id, source, known) "
+                "SELECT id, s, false FROM (SELECT id FROM indicators ORDER BY id LIMIT 20) i, "
+                "unnest(ARRAY['urlhaus', 'threatfox']) s"
+            )
+        )
+        # Answers marked "not checked" were never sent anywhere: they spend nothing.
+        await conn.execute(
+            text(
+                "INSERT INTO indicator_intel (indicator_id, source, known, tags) "
+                "SELECT id, 'urlhaus', false, ARRAY['not-checked'] FROM indicators "
+                "ORDER BY id OFFSET 20 LIMIT 500"
+            )
+        )
+        # A day of lookups for other senders (answered: not candidates any more).
+        await conn.execute(
+            text(
+                "WITH i AS (INSERT INTO indicators (type, value, role, first_seen, last_seen) "
+                "SELECT 'domain', 'done' || g || '.badhost.ru', 'download_host', now(), now() "
+                "FROM generate_series(1, 1000) g RETURNING id), "
+                "l AS (INSERT INTO indicator_sessions SELECT id, 'd' || id, "
+                "CAST('203.0.113.0' AS inet) + id % 250, 'ssh', now() FROM i) "
+                "INSERT INTO indicator_intel (indicator_id, source, known) "
+                "SELECT id, s, false FROM i, unnest(ARRAY['urlhaus', 'threatfox']) s"
+            )
+        )
+        await conn.execute(text("ANALYZE indicators, indicator_sessions, indicator_intel"))
+    other = await add(engine, "other.badhost.ru", ["198.51.100.77"])
+    w = worker(Remote(), factory)
+    started = time.monotonic()
+    got = await w.candidates("abusech", limit=10)
+    assert time.monotonic() - started < 10
+    assert [c.id for c in got] == [other]  # the busy sender spent its share for today
+
+    # One answer fewer today: the sender is back under its share, for exactly one more lookup.
+    async with engine.begin() as conn:
+        await conn.execute(
+            text(
+                "DELETE FROM indicator_intel WHERE indicator_id = "
+                "(SELECT min(indicator_id) FROM indicator_intel)"
+            )
+        )
+    got = await w.candidates("abusech", limit=10)
+    assert len([c for c in got if c.value.startswith("spray")]) == 1
+
+
+async def test_an_answered_sha1_does_not_hold_a_candidate_slot(
+    engine: AsyncEngine, factory: async_sessionmaker[AsyncSession]
+) -> None:
+    # A SHA-1 has one abuse.ch source (ThreatFox). Once answered it must leave the ranking, not
+    # keep the first slot of every cycle while being skipped afterwards.
+    sha1 = await add(
+        engine, "d" * 40, ["198.51.100.1", "198.51.100.2"], kind="hash", role="hash", sightings=9
+    )
+    await add(engine, "next.badhost.ru", ["198.51.100.1", "198.51.100.2"], role="contacted_host")
+    async with engine.begin() as conn:
+        await conn.execute(
+            text(
+                "INSERT INTO indicator_intel (indicator_id, source, known) "
+                "VALUES (:i, 'threatfox', false)"
+            ),
+            {"i": sha1},
+        )
+    got = await worker(Remote(), factory).candidates("abusech", limit=1)
+    assert [c.value for c in got] == ["next.badhost.ru"]
+
+
 async def test_urls_wait_for_a_listed_host_and_hosts_come_first(
     engine: AsyncEngine, factory: async_sessionmaker[AsyncSession]
 ) -> None:

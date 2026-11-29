@@ -257,6 +257,22 @@ docker compose start ingest api backup
 
 The `ALTER` is one transaction: if it fails (for example `lock timeout`, when a session took a lock again), nothing was changed. End the sessions and run the `ALTER` again (the third and fourth commands), or just start the services (the last command).
 
+### Bloom filter indexes after an update from TimescaleDB 2.23 or older
+
+An update from TimescaleDB 2.23 or older prints `WARNING: bloom filter sparse indexes require action to re-enable`. When TimescaleDB compresses a day of events (after 7 days), it adds bloom filters on `session_id` and `src_ip`, so that a lookup by session or address can skip most of the compressed data. Up to 2.23 these filters used a hash that depends on how TimescaleDB was built. From 2.24 on, queries ignore the old filters. The data stays correct, but a lookup by session or address over days compressed before the update is slower.
+
+The `migrate` service fixes this by itself on every `just update` and `just up`. While compressed event chunks still have old filters, it schedules a background job in the database, `suckerpot_bloom_rebuild`, and logs `N compressed event chunks have bloom indexes from an older TimescaleDB; rebuilding one every 5 minutes in the background`. Each run recompresses one chunk (one day), newest first, and builds new filters. The data does not change. A run does nothing while the [disk guard](configuration.md#retention-and-disk-guard) is trimming, because recompressing needs room for one chunk. A node that keeps 90 days is done in about 7 hours. Then the job turns itself off, and the next `migrate` run removes it. Chunks with old filters also go away with retention.
+
+TimescaleDB has a setting that reads the old filters again (`timescaledb.read_legacy_bloom1_v1`). SuckerPot does not use it, because TimescaleDB warns that the old filters can then miss rows.
+
+To rebuild one more chunk at once, without waiting for the next run:
+
+```bash
+docker compose exec -T db sh -c 'PGPASSWORD="$POSTGRES_PASSWORD" exec psql -X -h 127.0.0.1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"' <<'SQL'
+SELECT format('CALL run_job(%s)', job_id) FROM timescaledb_information.jobs WHERE proc_name = 'suckerpot_bloom_rebuild' \gexec
+SQL
+```
+
 ## The state file
 
 `.suckerpot-state/last-update.json` is written by step 3. It looks like this, with example values:

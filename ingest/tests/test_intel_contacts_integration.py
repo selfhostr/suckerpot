@@ -168,6 +168,50 @@ async def test_one_source_address_cannot_spend_the_contact_budget(
     assert await candidates(factory, SOURCES, 10) == []
 
 
+async def test_a_busy_address_does_not_slow_the_contact_candidates_down(
+    engine: AsyncEngine, factory: async_sessionmaker[AsyncSession]
+) -> None:
+    # Thousands of known hashes from one sender that spent its daily share, plus a day of contact
+    # lookups: the share was counted per row over every link of the sender (quadratic, statement
+    # timeout); it is now read once per cycle.
+    ids = await seed(engine)
+    await link(engine, ids[H_KNOWN], ["203.0.113.1"], "one")
+    async with engine.begin() as conn:
+        await conn.execute(
+            text(
+                "WITH i AS (INSERT INTO indicators (type, value, role, first_seen, last_seen, "
+                "sensors, trusted) SELECT 'hash', md5(g::text) || md5((-g)::text), 'hash', now(), "
+                "now(), '{ssh}', true FROM generate_series(1, 6000) g RETURNING id), "
+                "l AS (INSERT INTO indicator_sessions SELECT id, 'b' || id, "
+                "CAST('198.51.100.9' AS inet), 'ssh', now() FROM i), "
+                "k AS (INSERT INTO indicator_intel (indicator_id, source, known) "
+                "SELECT id, 'virustotal', true FROM i) "
+                "INSERT INTO indicator_contact_checks (indicator_id, source) "
+                "SELECT id, 'virustotal' FROM i ORDER BY id LIMIT :n"
+            ),
+            {"n": CONTACTS_PER_SOURCE_PER_DAY},
+        )
+        await conn.execute(
+            text(
+                "WITH i AS (INSERT INTO indicators (type, value, role, first_seen, last_seen, "
+                "sensors, trusted) SELECT 'hash', md5((g * 7)::text) || md5(g::text), 'hash', "
+                "now(), now(), '{ssh}', true FROM generate_series(1, 1000) g RETURNING id), "
+                "l AS (INSERT INTO indicator_sessions SELECT id, 'd' || id, "
+                "CAST('192.0.2.0' AS inet) + id % 250, 'ssh', now() FROM i) "
+                "INSERT INTO indicator_contact_checks (indicator_id, source) "
+                "SELECT id, s FROM i, unnest(ARRAY['virustotal', 'threatfox']) s"
+            )
+        )
+        await conn.execute(
+            text(
+                "ANALYZE indicators, indicator_sessions, indicator_intel, indicator_contact_checks"
+            )
+        )
+    started = datetime.now(UTC)
+    assert [c.value for c in await candidates(factory, SOURCES, 10)] == [H_KNOWN]
+    assert datetime.now(UTC) - started < timedelta(seconds=10)
+
+
 async def test_store_replaces_one_source_keeps_first_seen_and_is_bounded(
     engine: AsyncEngine, factory: async_sessionmaker[AsyncSession]
 ) -> None:
