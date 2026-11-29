@@ -34,12 +34,14 @@ SOCK = "unix:///run/podman/podman.sock"
 
 # Read-only probes added on purpose after v0.12.1, which the recorded calls do not have: the list
 # of containers left by an interrupted restart (scripts/lib/stackop.sh) and the version the
-# containers run (status.sh). They change nothing; every other call must stay the same.
+# containers run and the TimescaleDB extension version (status.sh). They change nothing; every
+# other call must stay the same.
 ADDED_PROBES = (
     re.compile(
         r"^docker ps -a --filter label=com\.docker\.compose\.project=\S+ --format \{\{\.Names\}\} \{\{\.State\}\}$"
     ),
     re.compile(r"^docker compose exec -T ingest printenv SUCKERPOT_RUNNING_VERSION$"),
+    re.compile(r"^docker compose exec -T db sh -c \S+ exec psql -X -At .* SELECT e\.extversion "),
 )
 
 

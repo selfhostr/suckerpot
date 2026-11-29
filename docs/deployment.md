@@ -477,13 +477,15 @@ just restore backups/suckerpot-20261024T020000Z.dump   # a dump file on the host
 
 This **replaces the whole database**, but only once the dump has restored cleanly. The script asks you to type `restore` (or pass `--yes`), prints the size of the dump, and then:
 
-1. checks the dump with `pg_restore -l`;
-2. restores it into a **side database** (`<db>_restore`) while ingest and the API keep running on the live database. A leftover side database of an earlier failed run is dropped first;
+1. checks that the dump is readable, and reads the TimescaleDB version that made it (the dump records it);
+2. restores it into a **side database** (`<db>_restore`) while ingest and the API keep running on the live database. A leftover side database of an earlier failed run is dropped first. The side database gets the extension at the dump's TimescaleDB version, because a TimescaleDB dump restores only into the version that made it. When that version is older than the image's, the extension of the side database is then updated to the image's version (`ALTER EXTENSION timescaledb UPDATE`, first statement of a fresh `psql -X` session);
 3. checks the side database: `alembic_version` has exactly one row and the `events` hypertable exists. If any step fails, it drops the side database, says that nothing was changed and exits with an error. The live database and the services are untouched;
 4. only now stops ingest, the API and the backup service, refuses new connections, terminates the remaining ones (TimescaleDB keeps a background worker connected to every database with the extension) and swaps the two databases with one transaction of `ALTER DATABASE ... RENAME`: the live one becomes `<db>_before_restore`, the restored one becomes the live one. The restore refuses to start while a `<db>_before_restore` exists (see below);
 5. restarts the TimescaleDB background jobs on the restored database (a renamed database loses its scheduler), runs the migrations (which re-apply the role grants), starts ingest, the API and the backup service and waits until they are healthy. Then it drops `<db>_before_restore`, unless you pass `--keep-previous`.
 
 Sensors keep running during a restore: their events wait in Redis and are ingested afterwards.
+
+**TimescaleDB versions.** The db image ships the libraries of many older TimescaleDB versions, so a dump of an older node restores on a newer image. A dump is refused before anything is changed when its version is newer than the image's (update this node first), or older than every version the image ships. Then update the node the dump comes from first (`just update` there: after v0.16.1 its `migrate` step brings the extension to the version of its image, see [the TimescaleDB extension](updates.md#the-timescaledb-extension)), take a new dump there and restore that one.
 
 **Disk space.** Until the swap, the side database lives next to the live one, so the restore needs room for a second copy of the database (and `--keep-previous` keeps the old one until you drop it by hand). Check `docker system df` and the size of the `db-data` volume first.
 
@@ -512,7 +514,7 @@ docker compose up -d --wait ingest api backup
 
 Replace `suckerpot` with your `POSTGRES_DB`. The last `psql` call starts the TimescaleDB background jobs on the database you just renamed. The same commands work later if you used `--keep-previous` and want to go back.
 
-`just test-backup-restore` (and the CI job `backup-restore`) proves the whole path on a throwaway project: it dumps a known data set with the `backup` service, changes the data, restores the dump with `restore-db.sh`, checks the row counts, the migration head, the role grants and the TimescaleDB jobs, and then checks that a truncated dump is refused and leaves the live database alone. It refuses to run unless `COMPOSE_PROJECT_NAME` is a throwaway name and `SUCKERPOT_VOLUME_PREFIX` equals it.
+`just test-backup-restore` (and the CI job `backup-restore`) proves the whole path on a throwaway project: it dumps a known data set with the `backup` service, changes the data, restores the dump with `restore-db.sh`, checks the row counts, the migration head, the role grants and the TimescaleDB jobs, and then checks that a truncated dump is refused and leaves the live database alone. It also restores a dump made with an older TimescaleDB version that the image ships, checks that it ends at the image's version, and checks that a dump of a version the image does not ship is refused. It refuses to run unless `COMPOSE_PROJECT_NAME` is a throwaway name and `SUCKERPOT_VOLUME_PREFIX` equals it.
 
 ### Deleting data on purpose
 
@@ -651,7 +653,7 @@ sudo systemctl daemon-reload
 
 The database and the node identity (network key, pseudonym, settings) stay on the core: nothing is reinstalled.
 
-1. **Back up.** Update the node to a release with M39 and take a dump: `just backup-host`.
+1. **Back up.** Update the node to a release with M39 and take a dump: `just backup-host`. Check first that `just status` shows no TimescaleDB warning: a dump restores only into the TimescaleDB version that made it, and the new host may not ship an old one (see [the TimescaleDB extension](updates.md#the-timescaledb-extension)).
 2. **Bring up the tunnel** between the two hosts and the core's tunnel rule (TCP 6379 from the tunnel only). Check from the sensors host that the core's tunnel address answers ping.
 3. **If the core is a new machine**, move the node there first: copy the checkout's `.env` (it holds the node's secrets; copy it over SSH), restore the dump (see [Data volumes and backups](#data-volumes-and-backups)) and check that the dashboard works. If the current host becomes the core, skip this step.
 4. **On the core**, make it the core and create the link certificate:

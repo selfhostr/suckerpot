@@ -12,7 +12,9 @@
 #   4. checks the row counts, the migration head, the role grants, the TimescaleDB jobs and that no
 #      side or previous database is left;
 #   5. negative case: a truncated copy of the dump must make restore-db.sh fail while the live
-#      database keeps its rows and ingest and api keep running.
+#      database keeps its rows and ingest and api keep running;
+#   6. a dump made with an older TimescaleDB version (one the image still ships) is restored and
+#      ends at the image's version; a dump of a version the image does not ship is refused.
 # The project is always torn down at the end.
 #
 # SAFETY: it refuses to run unless COMPOSE_PROJECT_NAME is set, is not "suckerpot", does not start
@@ -264,6 +266,49 @@ check_eq "no side database is left after the refusal" 0 "$(dbq postgres -c "SELE
 healthy ingest
 healthy api
 
+echo "== a dump made with an older TimescaleDB version is restored and updated"
+dbq postgres -c "DROP DATABASE \"$prev\" WITH (FORCE)" > /dev/null
+image_ts=$(dbq postgres -c "SELECT default_version FROM pg_available_extensions WHERE name = 'timescaledb'")
+# shellcheck disable=SC2016 # expanded inside the container
+old_ts=$(dc exec -T db sh -c 'ls "$(pg_config --pkglibdir)"' | tr -d '\r' | sed -n 's/^timescaledb-\([0-9][0-9.]*\)\.so$/\1/p' | sort -V | grep -vxF "$image_ts" | tail -n 1)
+[ -n "$old_ts" ] || die "the db image ships no TimescaleDB version older than $image_ts"
+olddb="${db}_oldts"
+dbq postgres -c "DROP DATABASE IF EXISTS \"$olddb\" WITH (FORCE)" -c "CREATE DATABASE \"$olddb\" TEMPLATE template0" > /dev/null
+dbq "$olddb" -c "CREATE EXTENSION timescaledb VERSION '$old_ts'" > /dev/null
+# The schema of today on the old extension version, without the migrate entrypoint (it would
+# update the extension first).
+dc run --rm --no-deps --entrypoint alembic -e "POSTGRES_DB=$olddb" migrate upgrade head > /dev/null
+dbq "$olddb" -c "
+INSERT INTO events (ts, sensor, session_id, type, src_ip, src_port, dst_port, data)
+SELECT now() - interval '1 day' + g * interval '1 second', 'ssh', 'br-old', 'login_attempt', '192.0.2.20'::inet, 40010, 22, '{}'::jsonb
+FROM generate_series(1, 7) g" > /dev/null
+check_eq "the old database runs the old TimescaleDB" "$old_ts" "$(dbq "$olddb" -c "SELECT extversion FROM pg_extension WHERE extname = 'timescaledb'")"
+# shellcheck disable=SC2016 # expanded inside the container
+dump_old() { dc exec -T db sh -c 'PGPASSWORD="$POSTGRES_PASSWORD" exec pg_dump -Fc -h 127.0.0.1 -U "$POSTGRES_USER" -d "$0"' "$olddb"; }
+dump_old > "$tmp/old.dump"
+bash scripts/restore-db.sh --yes "$tmp/old.dump" | tee "$tmp/old.log"
+grep -q "updating TimescaleDB in the side database from $old_ts to $image_ts" "$tmp/old.log" || die "the restore did not update the extension"
+check_eq "the restored database runs the image's TimescaleDB" "$image_ts" "$(dbq "$db" -c "SELECT extversion FROM pg_extension WHERE extname = 'timescaledb'")"
+check_eq "the old dump's events are there" 7 "$(dbq "$db" -c "SELECT count(*) FROM events")"
+healthy ingest
+healthy api
+
+echo "== negative case: a dump of a TimescaleDB version the image does not ship"
+dbq "$olddb" -c "UPDATE _timescaledb_catalog.metadata SET value = '2.1.0' WHERE key = 'timescaledb_version'" > /dev/null
+dump_old > "$tmp/ancient.dump"
+before=$(dbq "$db" -c "SELECT count(*) FROM events")
+if bash scripts/restore-db.sh --yes "$tmp/ancient.dump" > "$tmp/ancient.log" 2>&1; then
+  cat "$tmp/ancient.log" >&2
+  die "restoring a dump of an unshipped TimescaleDB version succeeded"
+fi
+cat "$tmp/ancient.log"
+grep -q "made with TimescaleDB 2.1.0" "$tmp/ancient.log" || die "the refusal does not name the dump's version"
+grep -q "Update the node the dump comes from first" "$tmp/ancient.log" || die "the refusal does not say what to do"
+pass "a dump of an unshipped TimescaleDB version is refused"
+check_eq "the live database is intact" "$before" "$(dbq "$db" -c "SELECT count(*) FROM events")"
+check_eq "no side database is left" 0 "$(dbq postgres -c "SELECT count(*) FROM pg_database WHERE datname = '${db}_restore'")"
+dbq postgres -c "DROP DATABASE \"$olddb\" WITH (FORCE)" > /dev/null
+
 # Guard against a silently shrinking test: every check above must have run.
-[ "$checks" -ge 21 ] || die "only $checks checks ran, expected at least 21"
+[ "$checks" -ge 27 ] || die "only $checks checks ran, expected at least 27"
 echo "test-backup-restore: all $checks checks passed"

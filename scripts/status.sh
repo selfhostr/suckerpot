@@ -292,6 +292,21 @@ if [ "$(node_role)" = core ]; then
     *) link_note="corelink is not healthy: the sensors host may not reach Valkey (docker compose logs corelink)" ;;
   esac
 fi
+# The TimescaleDB extension must follow the db image: migrate updates it before the migrations
+# (db/suckerpot_db/extension.py). Older than the image's version means migrate has not run since
+# the image changed, and a dump of this database cannot be restored on a host whose image no
+# longer ships that version.
+tsdb_note=""
+if printf '%s\n' "$ps_lines" | awk '$1 == "db" && $2 == "running" { f = 1 } END { exit !f }'; then
+  tsdb_sql="SELECT e.extversion || ' ' || a.default_version FROM pg_extension e JOIN pg_available_extensions a ON a.name = e.extname WHERE e.extname = 'timescaledb'"
+  # shellcheck disable=SC2016 # expanded inside the container
+  tsdb=$(dc exec -T db sh -c 'PGPASSWORD="$POSTGRES_PASSWORD" exec psql -X -At -h 127.0.0.1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "$0"' "$tsdb_sql" 2> /dev/null | tr -cd '0-9. ' || true)
+  read -r tsdb_have tsdb_want _ <<< "$tsdb" || true
+  if [[ ${tsdb_have:-} =~ ^[0-9.]+$ ]] && [[ ${tsdb_want:-} =~ ^[0-9.]+$ ]] && [ "$tsdb_have" != "$tsdb_want" ] &&
+    [ "$(printf '%s\n%s\n' "$tsdb_have" "$tsdb_want" | sort -V | head -n 1)" = "$tsdb_have" ]; then
+    tsdb_note="the TimescaleDB extension is at $tsdb_have, older than the $tsdb_want of the db image. Update it (migrate does it first): ${ENGINE_DC[*]} run --rm migrate (see docs/updates.md)"
+  fi
+fi
 if [ "$want_json" = 1 ]; then
   printf '%s' "$doc" | dc exec -T ingest python -I -c "$src" --json || rc=$?
 elif [ "$want_brief" = 1 ]; then
@@ -302,6 +317,10 @@ else
 fi
 if [ -n "$link_note" ]; then
   [ "$want_json" = 1 ] || echo "Link     $link_note"
+  [ "$rc" -ge 1 ] || rc=1
+fi
+if [ -n "$tsdb_note" ]; then
+  [ "$want_json" = 1 ] || echo "Database $tsdb_note"
   [ "$rc" -ge 1 ] || rc=1
 fi
 exit "$rc"
