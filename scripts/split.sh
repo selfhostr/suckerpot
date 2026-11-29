@@ -165,6 +165,27 @@ node_image() {
 }
 redis_image() { node_image redis; }
 
+# ensure_redis_image IMAGE: link-init needs the node's Valkey image. On a fresh core it is not there
+# yet, and `just up` cannot fetch it before the certificate exists (the core overlay needs it to
+# render). Images mode: verify its signature and pull it by the verified digest (verify-images.sh
+# --only redis, which does not render the stack). Source mode: build it from this checkout, with the
+# base compose file only (the same image name, without the core overlay).
+ensure_redis_image() {
+  local image=$1 version
+  ctr image inspect "$image" > /dev/null 2>&1 && return 0
+  if [ "$(env_get SUCKERPOT_INSTALL_MODE source)" = images ]; then
+    version=$(env_get SUCKERPOT_VERSION)
+    [ -n "$version" ] || die "the Valkey image $image is not on this host, and SUCKERPOT_VERSION is not set in .env to fetch it"
+    echo "The Valkey image is not on this host yet: verifying its signature and pulling it ($version)."
+    bash scripts/verify-images.sh --pull --only redis "$version" ||
+      die "the Valkey image $image could not be verified and pulled; nothing was changed"
+  else
+    echo "The Valkey image is not on this host yet: building it from this checkout."
+    COMPOSE_FILE=docker-compose.yml dc build redis || die "the Valkey image $image could not be built; nothing was changed"
+  fi
+  ctr image inspect "$image" > /dev/null 2>&1 || die "the Valkey image $image is still not on this host; nothing was changed"
+}
+
 cmd_link_init() {
   local force=0 image out name b64 n=0
   [ "${1:-}" != --force ] || force=1
@@ -174,7 +195,7 @@ cmd_link_init() {
     die "the link already has a certificate. --force makes a new one; the sensors host then needs a new export."
   fi
   image=$(redis_image)
-  ctr image inspect "$image" > /dev/null 2>&1 || die "the Valkey image $image is not on this host yet (just up, or just update, first)"
+  ensure_redis_image "$image"
   # openssl inside the node's own Valkey image, with no network, as the image's user, in a tmpfs.
   # The CA key exists only there: it signs one certificate and is gone with the container. The
   # server key comes back on the container's output: --log-driver none keeps it out of the engine's
@@ -209,7 +230,12 @@ cmd_link_init() {
   chmod 600 .env
   echo "The link certificate is in .env (SENSORS_LINK_CA, SENSORS_LINK_TLS_CERT, SENSORS_LINK_TLS_KEY)."
   echo "Valid 10 years; the CA key was never written down, so no other certificate can be signed with it."
-  echo "Next: just up, then ./scripts/split.sh export FILE."
+  if [ "$(env_get SUCKERPOT_INSTALL_MODE source)" = images ]; then
+    echo "Next: ./scripts/verify-images.sh --pull $(env_get SUCKERPOT_VERSION) (a new core may not have every release image yet),"
+    echo "then just up, then ./scripts/split.sh export FILE."
+  else
+    echo "Next: just up, then ./scripts/split.sh export FILE."
+  fi
 }
 
 cmd_export() {
@@ -264,6 +290,11 @@ cmd_export() {
   n=$(grep -c '^[A-Z]' "$file" || true)
   names=$(grep -c '^REDIS_SENSOR_' "$file" || true)
   echo "Wrote $file (mode 0600): $n settings, of which $names sensor passwords. No other secret of this node is in it."
+  if [ "$(env_get SUCKERPOT_INSTALL_MODE source)" != images ]; then
+    echo "Note: this core builds its images from source (SUCKERPOT_INSTALL_MODE=source), and the export says so: the sensors"
+    echo "host will build its images too. To run the signed release images on both hosts, switch this core first"
+    echo "(./scripts/update.sh --images vX.Y.Z, see docs/updates.md), then export again."
+  fi
   local copies=$file
   if traps_copy "$file.traps.json" "$force"; then
     copies="$file $file.traps.json $file.traps.json.minisig"

@@ -22,6 +22,8 @@ SuckerPot is built to be attacked. Install it on a dedicated machine that holds 
 | Outbound access | Yes, for the install | The host pulls images from the registry and checks their signatures. This traffic uses the host's own address. See [Anonymous egress](#what-leaves-this-machine). |
 | Router | Forwarding for the sensor ports you chose | See [Ports to forward](#ports-to-forward). |
 
+The sensors host of a [split node](deployment.md#split-across-two-hosts) runs only the sensors and one relay, but needs 2 GiB too: with twelve sensors on 1 GiB, the kernel kills sensors for lack of memory (exit code 137). On 2 GiB about 770 MiB stay free.
+
 The memory figures are sizing targets. Check the real use on your host with `docker stats` after the first day.
 
 ## Podman (experimental)
@@ -91,7 +93,7 @@ To switch an existing participant install to full mode, run `./scripts/install.s
 | `images` (default) | Signed release images from the registry. The installer checks each signature before it runs anything. | You want a released version. This is the normal choice. |
 | `source` | Images built on this machine from the checkout. | You want to run your own changes, or no release is published yet. It takes longer. |
 
-The mode is saved as `SUCKERPOT_INSTALL_MODE` in `.env`. Updates use the same mode.
+The mode is saved as `SUCKERPOT_INSTALL_MODE` in `.env`. Updates use the same mode. To move a source install to the release images later, run `just update --images` (see [From source to the release images](updates.md#from-source-to-the-release-images)).
 
 ## Install in one command
 

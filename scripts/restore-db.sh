@@ -30,13 +30,21 @@
 # a version the image does not ship (too old) or of a newer version is refused before anything is
 # changed: update the node the dump comes from (or this node) first.
 #
+# Fresh host: the restricted database roles that the dump's row security policies name do not exist
+# on a new machine (no migration ran there yet). They are created first, as bare NOLOGIN roles; the
+# migration after the swap sets them up. Only the node's own role names (POSTGRES_*_USER or their
+# defaults) are created: another missing name, or a pg_* name, is refused before anything changes. So the restore works on an empty database volume too:
+# create the volumes, start only db, restore.
+#
+# SUCKERPOT_VOLUME_PREFIX comes from the environment (`just restore`), else from .env.
+#
 # The restore needs room for a second copy of the database. Sensors keep running; their events
 # wait in Redis and are ingested afterwards.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
-# shellcheck source=scripts/lib/engine.sh
-. scripts/lib/engine.sh
+# shellcheck source=scripts/lib/env.sh
+. scripts/lib/env.sh
 if ! engine_ready; then
   echo "restore: $ENGINE_UNREADY_MSG" >&2
   exit 1
@@ -52,7 +60,13 @@ while [ $# -gt 0 ]; do
 done
 file=${1:-}
 image=$(engine_image "$(awk '/^  db:/ {indb=1} indb && /image: / {print $2; exit}' docker-compose.yml)")
-backups_volume=${SUCKERPOT_BACKUPS_VOLUME:-${SUCKERPOT_VOLUME_PREFIX:?SUCKERPOT_VOLUME_PREFIX must be set}_backups}
+# The environment first (`just` loads .env into it), else .env itself: the script also runs directly.
+SUCKERPOT_VOLUME_PREFIX=${SUCKERPOT_VOLUME_PREFIX:-$(env_get SUCKERPOT_VOLUME_PREFIX)}
+if [ -n "$SUCKERPOT_VOLUME_PREFIX" ] && ! [[ $SUCKERPOT_VOLUME_PREFIX =~ ^[a-z0-9][a-z0-9_-]{0,40}$ ]]; then
+  echo "restore: SUCKERPOT_VOLUME_PREFIX must match ^[a-z0-9][a-z0-9_-]{0,40}\$" >&2
+  exit 2
+fi
+backups_volume=${SUCKERPOT_BACKUPS_VOLUME:-${SUCKERPOT_VOLUME_PREFIX:?SUCKERPOT_VOLUME_PREFIX must be set (in the environment or in .env)}_backups}
 # Runs a command on the backups volume (read-only, no network).
 in_backups() {
   ctr run --rm --network none --cap-drop ALL --security-opt no-new-privileges:true \
@@ -107,6 +121,14 @@ psqlx() {
   shift
   dc exec -T db sh -c \
     'PGPASSWORD="$POSTGRES_PASSWORD" exec psql -X -v ON_ERROR_STOP=1 -q -h 127.0.0.1 -U "$POSTGRES_USER" -d "$0" "$@"' "$database" "$@"
+}
+
+# Reads the SQL of a dump's post-data section on stdin and prints, once each, the role names its
+# CREATE POLICY statements grant to ("... ON public.t [AS ...] [FOR ...] TO a, b [USING ...]").
+# Only plain lower-case names are printed (the roles SuckerPot creates); PUBLIC is skipped.
+dump_policy_roles() {
+  sed -n 's/^CREATE POLICY [^ ]* ON [^ ]*\( AS [A-Z]*\)\{0,1\}\( FOR [A-Z]*\)\{0,1\} TO \([^ ;,]*\(, [^ ;,]*\)*\).*$/\3/p' |
+    tr ',' '\n' | tr -d ' ' | grep -E '^[a-z_][a-z0-9_]{0,62}$' | grep -vx public | sort -u || true
 }
 
 db=$(dc exec -T db sh -c 'printf %s "$POSTGRES_DB"' | tr -d '\r')
@@ -193,6 +215,51 @@ To go back to it instead, see "If the migration or the start fails after the swa
 EOF
   exit 1
 fi
+
+# The dump's row security policies name the restricted roles (CREATE POLICY ... TO suckerpot_api).
+# --no-owner and --no-acl do not cover them, and on a fresh host (a new machine, an empty data
+# volume) those roles do not exist yet, so pg_restore would stop there. Each missing role is
+# created first, as a bare NOLOGIN role with no privilege; the migration after the swap gives the
+# roles of this node their login, password and grants, and re-creates their policies. A role the
+# node does not use (another name, or the collector without the egress profile) stays NOLOGIN.
+echo "restore: checking the database roles the dump refers to"
+if ! policy_sql=$(read_dump | dc exec -T db sh -c 'pg_restore --section=post-data -f -; rc=$?; cat > /dev/null; exit $rc'); then
+  echo "restore: the dump is not readable (pg_restore failed), nothing was changed" >&2
+  exit 1
+fi
+mapfile -t policy_roles < <(printf '%s\n' "$policy_sql" | dump_policy_roles)
+policy_sql=""
+# Only this node's own restricted roles may be created: the names it gives them (the environment
+# first, as compose reads it, then .env), else the defaults of docker-compose.yml. A dump that names
+# another missing role is refused before anything is created; pg_* names are reserved.
+node_roles=" "
+for kind in INGEST API COLLECTOR ANALYZER; do
+  var=POSTGRES_${kind}_USER
+  node_roles+="${!var:-$(env_get "$var" "suckerpot_$(printf %s "$kind" | tr '[:upper:]' '[:lower:]')")} "
+done
+missing_roles=()
+for r in ${policy_roles[@]+"${policy_roles[@]}"}; do
+  case $r in
+    pg_*)
+      echo "restore: the dump's row security policies name the role $r: pg_* names are reserved by PostgreSQL, and SuckerPot never uses them. Nothing was changed." >&2
+      exit 1
+      ;;
+  esac
+  [ "$(psqlx postgres -At -c "SELECT count(*) FROM pg_roles WHERE rolname = '$r'" | tr -d '\r')" = "0" ] || continue
+  case $node_roles in
+    *" $r "*) missing_roles+=("$r") ;;
+    *)
+      echo "restore: the dump's row security policies name the database role \"$r\", which does not exist here and is not one of this node's roles (${node_roles# }). Nothing was changed." >&2
+      echo "restore: if the node the dump comes from used other role names, set the same POSTGRES_INGEST_USER, POSTGRES_API_USER, POSTGRES_COLLECTOR_USER or POSTGRES_ANALYZER_USER in .env here, then restore again." >&2
+      exit 1
+      ;;
+  esac
+done
+for r in ${missing_roles[@]+"${missing_roles[@]}"}; do
+  echo "restore: creating the missing database role $r (no login until the migration sets it up)"
+  psqlx postgres -c "CREATE ROLE \"$r\" NOLOGIN" > /dev/null ||
+    { echo "restore: could not create the database role $r; the live database and the running services are untouched" >&2; exit 1; }
+done
 
 echo "restore: loading the dump into the side database $side (the live database is not touched)"
 # From template0: template1 may already hold the extension, at the version it was created with.

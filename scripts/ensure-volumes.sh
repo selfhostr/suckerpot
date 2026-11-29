@@ -15,8 +15,8 @@
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
-# shellcheck source=scripts/lib/engine.sh
-. scripts/lib/engine.sh
+# shellcheck source=scripts/lib/env.sh
+. scripts/lib/env.sh
 if ! engine_ready; then
   echo "ensure-volumes: $ENGINE_UNREADY_MSG" >&2
   exit 1
@@ -24,9 +24,10 @@ fi
 force=0
 if [ "${1:-}" = "--force-empty" ] || [ "${SUCKERPOT_ALLOW_EMPTY_DB:-0}" = "1" ]; then force=1; fi
 
-prefix=${SUCKERPOT_VOLUME_PREFIX:-}
+# The environment first (`just` loads .env into it), else .env itself: the script also runs directly.
+prefix=${SUCKERPOT_VOLUME_PREFIX:-$(env_get SUCKERPOT_VOLUME_PREFIX)}
 if [ -z "$prefix" ]; then
-  echo "ensure-volumes: SUCKERPOT_VOLUME_PREFIX is not set (it comes from .env on the live host)" >&2
+  echo "ensure-volumes: SUCKERPOT_VOLUME_PREFIX is not set (in the environment or in .env of the live host)" >&2
   exit 1
 fi
 if ! [[ "$prefix" =~ ^[a-z0-9][a-z0-9_-]{0,40}$ ]]; then
@@ -49,7 +50,7 @@ exists() { ctr volume inspect "$1" > /dev/null 2>&1; }
 # A sensors host of a split node (M39) has no database and no backups: the empty-database check
 # and the ownership fixes below (made with the database image) do not apply there. Its volumes are
 # still created, so the compose file renders the same everywhere.
-role=${SUCKERPOT_ROLE:-$( (sed -n "s/^SUCKERPOT_ROLE=//p" "${ENV_FILE:-.env}" 2> /dev/null || true) | tail -n 1 | tr -d "\"' \r")}
+role=${SUCKERPOT_ROLE:-$(env_get SUCKERPOT_ROLE)}
 if [ "$role" = sensors ]; then
   for v in "${volumes[@]}"; do
     exists "$v" && continue

@@ -56,15 +56,14 @@ up *flags: _need-project ports
     bash scripts/ensure-volumes.sh "$@"
     # Podman: creates the sp-* networks (docker-compose.podman.yml marks them external).
     engine_prepare_networks
+    # On failure, says why: containers killed for lack of memory, images missing, or where to look.
+    . scripts/lib/upcheck.sh
     if [ "${SUCKERPOT_INSTALL_MODE:-source}" = images ]; then
       # Release images are pulled and verified by the installer and the updater: never build over them.
       # An image that is not local was never verified: --pull never fails instead of fetching it.
-      engine_stack_up -d --no-build --pull never --wait || {
-        echo "an image is missing locally; run: just update (it verifies and pulls the release images)" >&2
-        exit 1
-      }
+      up_with_hint images -d --no-build --pull never --wait || exit 1
     else
-      engine_stack_up -d --build --wait
+      up_with_hint source -d --build --wait || exit 1
     fi
 
 # Start the stack for tests: dashboard authentication OFF (docker-compose.ci.yml).

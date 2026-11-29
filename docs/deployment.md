@@ -440,6 +440,23 @@ Keep `COOKIE_SECURE=true` (the default). The browser talks HTTPS to the tunnel, 
 
 Set `AUTH_TRUSTED_PROXIES` to the CIDR range of the machine that runs the tunnel. Then the API takes the client address from the tunnel's `CF-Connecting-IP` header, but only for requests that really come from that range. Without it, every login attempt appears to come from the tunnel, and the per-address login limit becomes one limit for everybody.
 
+## Dashboard on the LAN only
+
+The dashboard port serves plain HTTP. SuckerPot does not terminate TLS itself, and the login needs HTTPS: with `COOKIE_SECURE=true` (the default) the session cookies are `__Host-` cookies with the `Secure` flag, and a browser keeps such a cookie only from an HTTPS page or from `localhost`. So opening `http://192.0.2.1:8443` from another machine of the LAN does not work. When `API_ALLOWED_HOSTS` (or `API_ALLOWED_ORIGINS`) is set, the API answers `Invalid host header` to a host it does not list; when it is not, the page loads but the login cannot keep its session. Adding the LAN address to `API_ALLOWED_HOSTS` alone does not change the second part.
+
+The supported ways, from the simplest:
+
+1. **An SSH tunnel** to the dashboard port, as on a single host (see [Open the dashboard](getting-started.md#2-open-the-dashboard)). With `DASHBOARD_BIND=127.0.0.1` (the default):
+
+   ```bash
+   ssh -N -L 8443:127.0.0.1:8443 <admin>@192.0.2.1
+   ```
+
+   Then open `http://localhost:8443` on your own machine. The API always accepts `localhost` and `127.0.0.1`, whatever `API_ALLOWED_HOSTS` says, and browsers treat `localhost` as a secure context, so the `__Host-` cookies work. Nothing else is needed: no `.env` change, and the dashboard port is never open on the LAN.
+2. **A TLS-terminating proxy on the LAN**, for example Caddy with its internal certificate authority, or a tunnel such as cloudflared. Configure it as in [Behind a TLS-terminating tunnel](#behind-a-tls-terminating-tunnel): its host name in `API_ALLOWED_HOSTS` and its full `https://` origin in `API_ALLOWED_ORIGINS` (both can be set with `just set`, for example `just set API_ALLOWED_HOSTS=dash.lan API_ALLOWED_ORIGINS=https://dash.lan`), `DASHBOARD_BIND` and an upstream filter as in [Dashboard bind and upstream filtering](#dashboard-bind-and-upstream-filtering). A proxy that is reached by its IP address works the same way: list the address in both variables (`https://192.0.2.1` as the origin). The browser must trust the proxy's certificate.
+
+Do not set `COOKIE_SECURE=false` to reach the dashboard over plain HTTP on a LAN. It drops the `Secure` flag and the `__Host-` prefix, and the session cookie and the password then cross the network in clear text. It is for local development only.
+
 ## Data volumes and backups
 
 ### The volumes are external
@@ -453,6 +470,10 @@ The test overlays (`docker-compose.it.yml` for `just test-integration`, `docker-
 ### Missing database volume
 
 If `suckerpot_db-data` is missing but `suckerpot_backups` holds dumps, `just up` stops with a message instead of silently creating an empty database. Then either restore (create the volumes with `scripts/ensure-volumes.sh --force-empty`, start only the database with `docker compose up -d --wait db`, then `just restore latest`), or start from scratch on purpose with `just up --force-empty` (or `SUCKERPOT_ALLOW_EMPTY_DB=1`).
+
+The same three steps restore a dump on a **new machine** (copy the dump over first and restore it by its path). There the database is empty and no migration has run, so the restricted database roles (`suckerpot_ingest`, `suckerpot_api` and the others) do not exist yet. The restore creates the ones the dump refers to before it loads it (see step 2 below); you do not need to run `migrate` first. In images mode, verify and pull the release images first (`./scripts/verify-images.sh --pull vX.Y.Z`): the restore runs the `migrate` image.
+
+`scripts/ensure-volumes.sh` and `scripts/restore-db.sh` read `SUCKERPOT_VOLUME_PREFIX` from `.env` when the environment does not set it, so they work run directly as well as through `just`.
 
 ### Daily backups
 
@@ -479,7 +500,7 @@ just restore backups/suckerpot-20261024T020000Z.dump   # a dump file on the host
 This **replaces the whole database**, but only once the dump has restored cleanly. The script asks you to type `restore` (or pass `--yes`), prints the size of the dump, and then:
 
 1. checks that the dump is readable, and reads the TimescaleDB version that made it (the dump records it);
-2. restores it into a **side database** (`<db>_restore`) while ingest and the API keep running on the live database. A leftover side database of an earlier failed run is dropped first. The side database gets the extension at the dump's TimescaleDB version, because a TimescaleDB dump restores only into the version that made it. When that version is older than the image's, the extension of the side database is then updated to the image's version (`ALTER EXTENSION timescaledb UPDATE`, first statement of a fresh `psql -X` session);
+2. creates the database roles that the dump's row security policies name (`CREATE POLICY ... TO suckerpot_api`) when they do not exist, as bare `NOLOGIN` roles with no privilege. That is the case on a new machine, where no migration ran yet. Only this node's own role names are created (`POSTGRES_INGEST_USER`, `POSTGRES_API_USER`, `POSTGRES_COLLECTOR_USER`, `POSTGRES_ANALYZER_USER`, or their defaults): a dump that names another missing role, or any `pg_*` role, is refused before anything is changed. If the old node used other names, set the same ones in `.env` first. The migration in step 5 gives the node's roles their login, password and grants, and re-creates their policies. A role the node does not use (the collector without the `egress` profile, or a role that had another name) stays `NOLOGIN`. Then it restores the dump into a **side database** (`<db>_restore`) while ingest and the API keep running on the live database. A leftover side database of an earlier failed run is dropped first. The side database gets the extension at the dump's TimescaleDB version, because a TimescaleDB dump restores only into the version that made it. When that version is older than the image's, the extension of the side database is then updated to the image's version (`ALTER EXTENSION timescaledb UPDATE`, first statement of a fresh `psql -X` session);
 3. checks the side database: `alembic_version` has exactly one row and the `events` hypertable exists. If any step fails, it drops the side database, says that nothing was changed and exits with an error. The live database and the services are untouched;
 4. only now stops ingest, the API and the backup service, refuses new connections, terminates the remaining ones (TimescaleDB keeps a background worker connected to every database with the extension) and swaps the two databases with one transaction of `ALTER DATABASE ... RENAME`: the live one becomes `<db>_before_restore`, the restored one becomes the live one. The restore refuses to start while a `<db>_before_restore` exists (see below);
 5. restarts the TimescaleDB background jobs on the restored database (a renamed database loses its scheduler), runs the migrations (which re-apply the role grants), starts ingest, the API and the backup service and waits until they are healthy. Then it drops `<db>_before_restore`, unless you pass `--keep-previous`.
@@ -515,7 +536,7 @@ docker compose up -d --wait ingest api backup
 
 Replace `suckerpot` with your `POSTGRES_DB`. The last `psql` call starts the TimescaleDB background jobs on the database you just renamed. The same commands work later if you used `--keep-previous` and want to go back.
 
-`just test-backup-restore` (and the CI job `backup-restore`) proves the whole path on a throwaway project: it dumps a known data set with the `backup` service, changes the data, restores the dump with `restore-db.sh`, checks the row counts, the migration head, the role grants and the TimescaleDB jobs, and then checks that a truncated dump is refused and leaves the live database alone. It also restores a dump made with an older TimescaleDB version that the image ships, checks that it ends at the image's version, and checks that a dump of a version the image does not ship is refused. It refuses to run unless `COMPOSE_PROJECT_NAME` is a throwaway name and `SUCKERPOT_VOLUME_PREFIX` equals it.
+`just test-backup-restore` (and the CI job `backup-restore`) proves the whole path on a throwaway project: it dumps a known data set with the `backup` service, changes the data, restores the dump with `restore-db.sh`, checks the row counts, the migration head, the role grants and the TimescaleDB jobs, and then checks that a truncated dump is refused and leaves the live database alone. It also restores a dump made with an older TimescaleDB version that the image ships, checks that it ends at the image's version, and checks that a dump of a version the image does not ship is refused. Last, it restores the first dump on a "fresh host": a new, empty database volume where no migration ran and none of the restricted roles exists, and checks the rows, the role logins and grants and the row security policies. It refuses to run unless `COMPOSE_PROJECT_NAME` is a throwaway name and `SUCKERPOT_VOLUME_PREFIX` equals it.
 
 ### Deleting data on purpose
 
@@ -593,6 +614,7 @@ A node can run on two machines instead of one: a **sensors host** that faces the
 
 - Both hosts run the same release, from M39 on.
 - The tunnel between them is yours to set up: WireGuard, managed by the operating system, outside SuckerPot. SuckerPot needs one thing from it: the sensors host must reach TCP 6379 on the core's tunnel address. On the core, allow only that port from the tunnel, **in the `forward` hook as well as `input`** (see [The core's tunnel filter](#the-cores-tunnel-filter)).
+- The sensors host needs 2 GiB of memory. With 1 GiB, the kernel kills sensors for lack of memory (exit code 137, and `just up` says so); on 2 GiB, with all twelve sensors, about 770 MiB stay free. Size the core like a full node (see [Requirements](install.md#requirements)).
 - The examples use `192.0.2.1` for the core's tunnel address and `192.0.2.2` for the sensors host. Use your own.
 ```
 
@@ -655,17 +677,32 @@ sudo systemctl daemon-reload
 The database and the node identity (network key, pseudonym, settings) stay on the core: nothing is reinstalled.
 
 1. **Back up.** Update the node to a release with M39 and take a dump: `just backup-host`. Check first that `just status` shows no TimescaleDB warning: a dump restores only into the TimescaleDB version that made it, and the new host may not ship an old one (see [the TimescaleDB extension](updates.md#the-timescaledb-extension)).
-2. **Bring up the tunnel** between the two hosts and the core's tunnel rule (TCP 6379 from the tunnel only). Check from the sensors host that the core's tunnel address answers ping.
-3. **If the core is a new machine**, move the node there first: copy the checkout's `.env` (it holds the node's secrets; copy it over SSH), restore the dump (see [Data volumes and backups](#data-volumes-and-backups)) and check that the dashboard works. If the current host becomes the core, skip this step.
+2. **Bring up the tunnel** between the two hosts and the core's tunnel rule (TCP 6379 from the tunnel only). Check from the sensors host that the tunnel carries the link port: `nc -zv 192.0.2.1 6379`. Do not use `ping`: the core's tunnel filter drops everything but the link port, ICMP included. Until step 4, nothing listens on the core's port, so `Connection refused` is the right answer here (the tunnel and the rule work); a timeout means the tunnel or the rule is wrong.
+3. **If the core is a new machine**, move the node there first. If the current host becomes the core, skip this step. On the new machine, with the same release as the old one:
+
+   ```bash
+   git clone https://github.com/selfhostr/suckerpot.git && cd suckerpot
+   git switch --detach vX.Y.Z                  # the old node's release
+   # copy .env (it holds the node's secrets) and the dump of step 1 over SSH, then:
+   ./scripts/verify-images.sh --pull vX.Y.Z    # images mode only: the restore runs the migrate image
+   ./scripts/ensure-volumes.sh --force-empty
+   docker compose up -d --wait db
+   just restore ~/suckerpot-20261101T020000Z.dump
+   ```
+
+   The restore creates the database roles the dump needs (the new database has none yet), runs the migrations and starts ingest, the API and the backup service: check that the dashboard works. Do not run `just up` yet: with the old `.env` it would start the sensors on the core too. Go on with step 4. The old node must stay stopped from now on: two nodes must never run with the same identity.
 4. **On the core**, make it the core and create the link certificate:
 
    ```bash
    ./scripts/split.sh role core --bind 192.0.2.1
    ./scripts/split.sh link-init
+   ./scripts/verify-images.sh --pull vX.Y.Z    # images mode only, when the core does not have every image yet
    just up
    ```
 
-   `role core` stops and removes the sensor containers on this host (their data volumes stay). Events already queued in Valkey are kept and stored. `link-init` runs `openssl` inside the node's own Valkey image, with no network. The certificate authority signs one certificate and its key is never written down.
+   `role core` stops and removes the sensor containers on this host (their data volumes stay). Events already queued in Valkey are kept and stored. `link-init` runs `openssl` inside the node's own Valkey image, with no network. The certificate authority signs one certificate and its key is never written down. When the Valkey image is not on the host yet (a new core), `link-init` fetches it first: in images mode it verifies its signature and pulls it by the verified digest (`verify-images.sh --pull --only redis`), from source it builds it. Run `verify-images.sh --pull` after `link-init`, not before `role core`: a core's stack can only be rendered once the link certificate is in `.env`, and `verify-images.sh` says so when it is not.
+
+   A node installed from source keeps building its images, and the export of step 5 passes that mode on to the sensors host. To run the signed release images on both hosts, switch the core first with `just update --images vX.Y.Z` (see [From source to the release images](updates.md#from-source-to-the-release-images)).
 5. **Export the sensors host's settings** on the core, copy them over SSH, then delete the file:
 
    ```bash
@@ -747,6 +784,8 @@ Migrations run on start. Read the [changelog](https://github.com/selfhostr/sucke
 | After an upgrade the browser shows only the dark background. | The browser kept old app files. Close every tab of the dashboard, then hard-reload with `Ctrl+Shift+R`. |
 | The dashboard is very slow through a tunnel, but the server is idle. | Usually the uplink is saturated. Compare a ping to your gateway with a ping to an internet host (for example `ping -c 10 192.0.2.1` for the gateway and `ping -c 10 example.com`). High loss or delay on both points at the uplink, not at SuckerPot. |
 | The first image build fails with a DNS error. | A transient name-resolution failure while pulling a base image or package. Run `docker compose build` again. |
+| `just up` says containers were killed for lack of memory (exit code 137). | The host has too little memory for the services it runs: the kernel's OOM killer ended them. No image is missing, so `just update` does not help. Give the host more memory (2 GiB for a sensors host, see [Requirements](install.md#requirements)), turn sensors off with `just sensors`, or use [low-memory mode](install.md#low-memory-hosts). |
+| `just up` says images are missing locally. | Images mode runs only images that were verified. Run `just update` (or `./scripts/verify-images.sh --pull vX.Y.Z`): it verifies and pulls them. |
 
 ## After go-live
 

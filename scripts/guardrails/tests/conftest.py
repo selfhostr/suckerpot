@@ -43,6 +43,7 @@ COPIED = [
     "scripts/lib/geocheck.sh",
     "scripts/lib/nodeprofile.sh",
     "scripts/lib/stackop.sh",
+    "scripts/lib/upcheck.sh",
     "scripts/lib/pseudonym.sh",
     "scripts/lib/enrol_wait.sh",
     "scripts/lib/ports-check.sh",
