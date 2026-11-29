@@ -344,7 +344,7 @@ scripts/host/proxmox-firewall.sh --vmid 210 ... --role core \
 | Role | Options | Added rules | Why |
 | --- | --- | --- | --- |
 | `sensors` | `policy_out: DROP` (`ACCEPT` with `--open-out`), `dhcp: 1`, `ndp: 1` | `--vm-addr` is required. `OUT ACCEPT -dest <core> -p udp -dport 51820` then `OUT DROP -dest <core>` per core address, before the private-range drops; unless `--open-out`, NTP to the gateway before the drops and, after them, `OUT ACCEPT` of udp 123, tcp 443 and tcp 80 | The tunnel to the core and nothing else of it, from the sensors VM's own addresses only. Outbound, only what updates need: DNS, NTP, HTTPS (images, git, Sigstore, OS updates), HTTP (package mirrors). Answers to attackers are established traffic and pass. |
-| `core` | `policy_in: DROP`, `dhcp: 1`, `ndp: 1` | `OUT DROP -dest <sensors VM>` right after the DHCP drops; `IN ACCEPT -source <sensors VM> -p udp -dport 51820` and `IN DROP -source <sensors VM>` before the admin rules, per address | The core answers only the admin port, the private ports and WireGuard. The sensors VM reaches the WireGuard port only, never the admin SSH or a private port, even when `--admin-from` or `--private-from` covers it, and the core never opens a connection to it. |
+| `core` | `policy_in: DROP`, `dhcp: 1`, `ndp: 1` | `OUT DROP -dest <sensors VM>` right after the DHCP drops; `IN ACCEPT -source <sensors VM> -p udp -dport 51820` and `IN DROP -source <sensors VM>` before the admin rules, per address; then `IN ACCEPT -source <admin CIDR> -p icmp -icmp-type echo-request` (`-p icmpv6` for an IPv6 source), and the same for each `--allow-ping-from` | The core answers only the admin port, the private ports, WireGuard and ping from trusted sources. The sensors VM reaches the WireGuard port only, never the admin SSH, a private port or ping, even when `--admin-from` or `--private-from` covers it, and the core never opens a connection to it. |
 
 Limits. The strict outbound policy narrows the sensors VM's way out, it does not close it: a
 compromised sensors VM can still reach any public host on TCP 443, TCP 80 and UDP 123. Use
@@ -355,6 +355,32 @@ Proxmox accepts established traffic before these rules, so the tunnel's replies 
 core never starts a connection to the sensors VM, the sensors host must be the side that starts
 the tunnel: `Endpoint` and `PersistentKeepalive = 25` in its WireGuard settings, no `Endpoint`
 for it on the core. Without `--role` (or with `--role all`) the file is exactly what it was.
+
+A core runs no sensor, so its admin SSH may stay on port 22 (or any other sensor port): the
+script refuses a sensor port as the admin port for the other roles only. Private ports still
+may not be sensor ports.
+
+**Ping on the core.** `policy_in: DROP` drops ping too. The core accepts ICMP echo requests
+(ICMPv6 for an IPv6 source) from `--admin-from`, which may already reach its SSH, and from each
+`--allow-ping-from ADDR` (address or CIDR, repeat it; a monitoring host, for example). Nothing
+else is needed for ICMP to work: the errors that belong to a connection (destination
+unreachable, packet too big, time exceeded) are related traffic, and IPv6 neighbour discovery
+is the `ndp` option, both accepted by Proxmox before these rules. `--allow-ping-from` is refused
+without `--role core`: the other roles keep `policy_in: ACCEPT` and answer ping already.
+
+**Denying a host (`--deny-from`).** `--deny-from ADDR` (address or CIDR, IPv4 or IPv6, repeat
+it) writes `IN DROP -source ADDR` before the first `IN ACCEPT` (on a core, before the WireGuard
+accept). That host then reaches nothing on the VM, even when `--admin-from` or `--private-from`
+covers it: for example the hub VM, which sits on the core's LAN and must never reach the core.
+It works with every role. It is refused (exit 2) when it covers `--admin-from` (it would cut
+your SSH), a `--private-from`, a `--link-peer` (it would cut the tunnel) or an
+`--allow-ping-from`.
+
+```
+# the core VM; the hub VM 192.0.2.40 is on the same LAN and may reach nothing on it
+scripts/host/proxmox-firewall.sh --vmid 210 ... --role core \
+  --link-peer 192.0.2.11 --link-peer 2001:db8::11 --deny-from 192.0.2.40
+```
 Moving a VM to a role changes its options, which the script cannot tell from options you set
 yourself: `--apply` then asks for `--replace` (the backup keeps the old file). Inside the VMs,
 the nftables table still needs its link option (`--core-link` or `--sensors-link`).
@@ -394,16 +420,18 @@ Optional: `--gateway-all` (every port of the gateway), `--dns ADDR` (another res
 IPv4 or IPv6; repeat it), `--allow-out ADDR` (another LAN host, every port; repeat it),
 `--vm-addr ADDR` and `--vm-nic NAME` (see above), `--private-port N`
 (repeat it), `--private-from ADDR` (repeat it), `--private-from-admin`, `--role all|core|sensors`
-with `--link-peer ADDR` (repeat it), `--link-port N` and `--open-out` (a split node, see above),
+with `--link-peer ADDR` (repeat it), `--link-port N`, `--open-out` and `--allow-ping-from ADDR`
+(repeat it; a split node, see above), `--deny-from ADDR` (repeat it, any role, see above),
 `--apply`, `--replace`,
 `--set-nic-firewall`, `--undo`.
 
 Every value is checked before anything else happens (whole numbers for ports, real IPv4 and
 IPv6 addresses and CIDRs). A private port may not be the admin port, nor one of the sensors'
-default host ports, and a private port needs someone allowed to reach it. Wide values are
-accepted with a warning on stderr: an `--admin-from` or `--private-from` broader than a `/16`
-(IPv4) or a `/48` (IPv6), and an `--allow-out` that covers a whole private range, which would
-cancel the drop of that range.
+default host ports; the admin port may not be one either, except with `--role core`. A private
+port needs someone allowed to reach it. Wide values are accepted with a warning on stderr: an
+`--admin-from`, `--private-from` or `--allow-ping-from` broader than a `/16` (IPv4) or a `/48`
+(IPv6), and an `--allow-out` that covers a whole private range, which would cancel the drop of
+that range.
 
 ### Safety
 

@@ -545,6 +545,8 @@ def test_other_bad_arguments(box: Box, args: list[str]) -> None:
         ["--link-peer", "192.0.2.20"],
         ["--link-port", "51820"],
         ["--open-out"],
+        ["--deny-from", "192.0.2.30"],
+        ["--allow-ping-from", "192.0.2.31"],
     ],
 )
 def test_undo_takes_only_the_vmid(box: Box, extra: list[str]) -> None:
@@ -1323,6 +1325,7 @@ LINK_PEER = "192.0.2.20"
 LINK_PEER6 = "2001:db8::20"
 VM_ADDR = ("--vm-addr", "192.0.2.21", "--vm-addr", "2001:db8::21")
 SPLIT_OPTIONS = ["macfilter: 1", "dhcp: 1", "ndp: 1"]
+PING_ADMIN = "IN ACCEPT -source 198.51.100.0/24 -p icmp -icmp-type echo-request"
 STRICT_OUT = [
     "OUT ACCEPT -p udp -dport 123",
     "OUT ACCEPT -p tcp -dport 443",
@@ -1416,6 +1419,7 @@ def test_the_core_drops_by_default_and_takes_only_wireguard_from_the_sensors_vm(
         f"IN ACCEPT -source {LINK_PEER6} -p udp -dport 51900",
         f"IN DROP -source {LINK_PEER}",
         f"IN DROP -source {LINK_PEER6}",
+        PING_ADMIN,
         *ADMIN,
         "IN ACCEPT -source 198.51.100.0/24 -p tcp -dport 8443",
         "IN DROP -p tcp -dport 8443",
@@ -1470,3 +1474,177 @@ def test_bad_split_arguments(box: Box, args: list[str], message: str) -> None:
     proc = box.vm(*args)
     assert proc.returncode == 2
     assert message in proc.stderr
+
+
+# ---------------------------------------------------------------- core admin port, deny, ping
+CORE = ("--role", "core", "--link-peer", LINK_PEER)
+HUB_VM = "198.51.100.40"  # inside --admin-from: the point of --deny-from
+# What the script needs from PATH, for a run without python3.
+NO_PYTHON_TOOLS = "bash awk sed grep diff cmp sort timeout mktemp rm cat date tail wc env mkdir"
+
+
+@pytest.mark.parametrize("port", ["22", "443"])
+def test_a_core_may_use_a_sensor_port_for_the_admin_ssh(box: Box, port: str) -> None:
+    proc = box.run(*BASE[:5], port, *BASE[6:], *CORE)
+    assert proc.returncode == 0, proc.stderr
+    got = rules(generated(proc.stdout))
+    assert f"IN ACCEPT -source 198.51.100.0/24 -p tcp -dport {port}" in got
+    assert f"IN DROP -p tcp -dport {port}" in got
+
+
+@pytest.mark.parametrize(
+    "role",
+    [[], ["--role", "all"], ["--role", "sensors", "--link-peer", LINK_PEER, *VM_ADDR]],
+)
+def test_other_roles_still_refuse_a_sensor_port_for_the_admin_ssh(
+    box: Box, role: list[str]
+) -> None:
+    proc = box.run(*BASE[:5], "22", *BASE[6:], *role)
+    assert proc.returncode == 2
+    assert "is a sensor port" in proc.stderr
+
+
+def test_a_core_still_refuses_a_sensor_port_as_a_private_port(box: Box) -> None:
+    proc = box.vm(*CORE, "--private-port", "443", "--private-from-admin")
+    assert proc.returncode == 2
+    assert "sensor port" in proc.stderr
+
+
+def test_deny_from_drops_a_host_before_every_accept_on_a_core(box: Box) -> None:
+    proc = box.vm(
+        *CORE,
+        "--deny-from",
+        HUB_VM,
+        "--deny-from",
+        "2001:db8:1::/64",
+        "--deny-from",
+        HUB_VM,
+        "--private-port",
+        "8443",
+        "--private-from-admin",
+    )
+    assert proc.returncode == 0, proc.stderr
+    got = rules(generated(proc.stdout))
+    assert got[got.index(LINK_LOCAL[-1]) + 1 :] == [
+        f"IN DROP -source {HUB_VM}",
+        "IN DROP -source 2001:db8:1::/64",
+        f"IN ACCEPT -source {LINK_PEER} -p udp -dport 51820",
+        f"IN DROP -source {LINK_PEER}",
+        PING_ADMIN,
+        *ADMIN,
+        "IN ACCEPT -source 198.51.100.0/24 -p tcp -dport 8443",
+        "IN DROP -p tcp -dport 8443",
+    ]
+
+
+@pytest.mark.parametrize("role", [[], ["--role", "sensors", "--link-peer", LINK_PEER, *VM_ADDR]])
+def test_deny_from_works_with_the_other_roles_too(box: Box, role: list[str]) -> None:
+    proc = box.vm(*role, "--deny-from", HUB_VM)
+    assert proc.returncode == 0, proc.stderr
+    got = rules(generated(proc.stdout))
+    first_in = next(i for i, r in enumerate(got) if r.startswith("IN "))
+    assert got[first_in] == f"IN DROP -source {HUB_VM}"
+    assert got[first_in + 1] == ADMIN[0]
+    assert not any("icmp" in r for r in got)
+
+
+@pytest.mark.parametrize(
+    ("extra", "message"),
+    [
+        (["--deny-from", "198.51.100.0/24"], "covers --admin-from"),
+        (["--deny-from", "198.51.0.0/16"], "covers --admin-from"),
+        (["--deny-from", "192.0.2.0/24"], "covers --link-peer 192.0.2.20"),
+        (["--deny-from", LINK_PEER], "covers --link-peer"),
+        (
+            [
+                "--private-port",
+                "8443",
+                "--private-from",
+                "203.0.113.5",
+                "--deny-from",
+                "203.0.113.0/24",
+            ],
+            "covers --private-from",
+        ),
+        (
+            ["--allow-ping-from", "203.0.113.5", "--deny-from", "203.0.113.5"],
+            "covers --allow-ping-from",
+        ),
+        (["--deny-from", "0.0.0.0/0"], "every address"),
+        (["--deny-from", "::/0"], "every address"),
+        (["--deny-from", "not-an-address"], "is not an IPv4 or IPv6 address"),
+        (["--deny-from"], "needs a value"),
+    ],
+)
+def test_bad_deny_from(box: Box, extra: list[str], message: str) -> None:
+    proc = box.vm(*CORE, *extra)
+    assert proc.returncode == 2
+    assert message in proc.stderr
+
+
+def test_deny_from_of_another_family_or_range_is_accepted(box: Box) -> None:
+    proc = box.vm(*CORE, "--deny-from", "2001:db8::/32", "--deny-from", "203.0.113.0/24")
+    assert proc.returncode == 0, proc.stderr
+
+
+def test_deny_from_overlap_checks_without_python3(box: Box) -> None:
+    """Without python3, IPv4 containment is computed by the script itself."""
+    nopy = box.base / "nopy"
+    nopy.mkdir()
+    for tool in NO_PYTHON_TOOLS.split():
+        found = shutil.which(tool, path=PATH)
+        if found:
+            (nopy / tool).symlink_to(found)
+    path = f"{box.shim}:{nopy}"
+    proc = box.vm(*CORE, "--deny-from", "198.51.0.0/16", PATH=path)
+    assert proc.returncode == 2, proc.stderr
+    assert "covers --admin-from" in proc.stderr
+    proc = box.vm(*CORE, "--deny-from", HUB_VM, PATH=path)
+    assert proc.returncode == 0, proc.stderr
+
+
+def test_a_core_answers_ping_from_the_admin_network_and_listed_sources(box: Box) -> None:
+    proc = box.vm(
+        *CORE,
+        "--allow-ping-from",
+        "203.0.113.7",
+        "--allow-ping-from",
+        "2001:db8:2::/64",
+        "--allow-ping-from",
+        "198.51.100.0/24",
+    )
+    assert proc.returncode == 0, proc.stderr
+    got = rules(generated(proc.stdout))
+    pings = [r for r in got if "icmp" in r]
+    assert pings == [
+        PING_ADMIN,
+        "IN ACCEPT -source 203.0.113.7 -p icmp -icmp-type echo-request",
+        "IN ACCEPT -source 2001:db8:2::/64 -p icmpv6 -icmp-type echo-request",
+    ]
+    # After the drops of the sensors VM, so it cannot ping the core.
+    assert got.index(f"IN DROP -source {LINK_PEER}") < got.index(PING_ADMIN)
+
+
+def test_an_ipv6_admin_network_gets_an_icmpv6_ping_rule(box: Box) -> None:
+    proc = box.run(*BASE[:-1], "2001:db8:3::/64", *CORE)
+    assert proc.returncode == 0, proc.stderr
+    got = rules(generated(proc.stdout))
+    assert "IN ACCEPT -source 2001:db8:3::/64 -p icmpv6 -icmp-type echo-request" in got
+
+
+@pytest.mark.parametrize(
+    "role", [[], ["--role", "all"], ["--role", "sensors", "--link-peer", LINK_PEER, *VM_ADDR]]
+)
+def test_allow_ping_from_needs_a_core(box: Box, role: list[str]) -> None:
+    proc = box.vm(*role, "--allow-ping-from", "203.0.113.7")
+    assert proc.returncode == 2
+    assert "--allow-ping-from needs --role core" in proc.stderr
+
+
+def test_allow_ping_from_is_checked(box: Box) -> None:
+    proc = box.vm(*CORE, "--allow-ping-from", "0.0.0.0/0")
+    assert proc.returncode == 2
+    assert "every address" in proc.stderr
+    wide = box.vm(*CORE, "--allow-ping-from", "203.0.0.0/8")
+    assert wide.returncode == 0, wide.stderr
+    assert "--allow-ping-from 203.0.0.0/8 is wider than a /16" in wide.stderr
