@@ -74,6 +74,8 @@ class Status:
             '    echo "docker $*" >> "$SHIM_LOG"; cat "$SHIM_DIR/cli.json"; exit "${SHIM_CLI_RC:-0}" ;;\n'
             '  "compose exec -T ingest python -m ingest.network.cli status --last-batch")\n'
             '    echo \'{"batch": "last"}\'; exit 0 ;;\n'
+            '  "compose exec -T db sh -c "*) echo "docker $*" >> "$SHIM_LOG";'
+            ' echo "${SHIM_TSDB:-}"; exit 0 ;;\n'
             '  "compose exec -T ingest python -I -c "*) shift 7; exec '
             + sys.executable
             + ' -I -c "$@" ;;',
@@ -424,6 +426,28 @@ def test_a_once_a_day_schedule_from_an_older_release_still_shows(st: Status) -> 
     rc, out, _ = st.run()
     assert rc == 0, out
     assert "Automatic: on, next window 05:12." in out
+
+
+def test_an_old_timescaledb_extension_is_a_warning(st: Status) -> None:
+    rc, out, err = st.run(SHIM_TSDB="2.22.1 2.31.0")
+    assert rc == 1, out + err
+    assert "TimescaleDB extension is at 2.22.1, older than the 2.31.0 of the db image" in out
+    assert "docker compose run --rm migrate" in out
+    # Read with psql -X, as the owner, never with the password on the command line.
+    calls = [c for c in st.sb.calls() if "exec -T db sh -c" in c]
+    assert calls
+    assert all("psql -X" in c and SECRET not in c for c in calls)
+    # Numbers, not strings: 2.9.x is older than 2.31.0.
+    rc, out, _ = st.run(SHIM_TSDB="2.9.3 2.31.0")
+    assert rc == 1
+    assert "at 2.9.3, older" in out
+
+
+def test_a_current_timescaledb_extension_says_nothing(st: Status) -> None:
+    for answer in ("2.31.0 2.31.0", "", "garbage", "2.32.0 2.31.0"):
+        rc, out, err = st.run(SHIM_TSDB=answer)
+        assert rc == 0, answer + out + err
+        assert "TimescaleDB" not in out
 
 
 def test_network_status_failure_is_reported_not_fatal(st: Status) -> None:

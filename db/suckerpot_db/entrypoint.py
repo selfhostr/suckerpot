@@ -1,5 +1,8 @@
 """Migrate entrypoint: enforce the secrets policy, run the command, then re-apply the roles.
 
+Before ``alembic upgrade``, the TimescaleDB extension is updated to the version the db image
+ships when it is older (suckerpot_db.extension). A failed update stops here: no migration runs.
+
 Policy: owner, ingest and api database passwords are at least 24 characters long and pairwise
 distinct; the optional collector and analyzer passwords (M21) follow the same rules when set,
 unless SUCKERPOT_ALLOW_DEFAULT_SECRETS=1 (development and CI only). Only variable names are ever
@@ -18,6 +21,7 @@ from sqlalchemy.ext.asyncio import create_async_engine
 
 from suckerpot_db.diskguard import DiskGuardError, apply_disk_guard
 from suckerpot_db.engine import database_url_from_env
+from suckerpot_db.extension import ExtensionError, update_timescaledb
 from suckerpot_db.retention import RetentionError, apply_retention
 from suckerpot_db.roles import RoleError, apply_roles
 
@@ -60,6 +64,8 @@ def main(argv: list[str] | None = None) -> None:
         sys.exit(1)
     if not args:
         args = ["alembic", "upgrade", "head"]
+    if is_upgrade(args):
+        update_extension()
     rc = subprocess.run(args, check=False).returncode  # noqa: S603
     if rc == 0 and is_upgrade(args):
         try:
@@ -86,6 +92,25 @@ def main(argv: list[str] | None = None) -> None:
             sys.exit(1)
         print(f"migrate: retention policies applied (raw events kept {days} days)", file=sys.stderr)
     sys.exit(rc)
+
+
+def update_extension() -> None:
+    """Update the TimescaleDB extension when it is older than the image's; exit 1 on failure."""
+    try:
+        done = asyncio.run(update_timescaledb())
+    except ExtensionError as exc:
+        print(f"migrate: {exc}", file=sys.stderr)
+        sys.exit(1)
+    except Exception as exc:
+        print(
+            "migrate: checking the TimescaleDB extension version failed "
+            f"({type(exc).__name__}); nothing was changed",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    if done is not None:
+        old, new = done
+        print(f"migrate: TimescaleDB extension updated from {old} to {new}", file=sys.stderr)
 
 
 def is_upgrade(args: list[str]) -> bool:

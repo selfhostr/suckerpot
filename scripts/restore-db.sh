@@ -23,6 +23,13 @@
 # database is dropped and nothing was changed. When the migration or the start fails after the
 # swap, both databases are kept and the exact commands to swap back are printed.
 #
+# TimescaleDB versions: a dump restores only into the extension version that made it (the dump
+# names it in _timescaledb_catalog.metadata). The side database is created at that version, the
+# dump is restored, then the extension is updated to the image's version (ALTER EXTENSION
+# timescaledb UPDATE, first statement of a fresh psql -X session), all before the swap. A dump of
+# a version the image does not ship (too old) or of a newer version is refused before anything is
+# changed: update the node the dump comes from (or this node) first.
+#
 # The restore needs room for a second copy of the database. Sensors keep running; their events
 # wait in Redis and are ingested afterwards.
 set -euo pipefail
@@ -93,12 +100,13 @@ if [ "$yes" -ne 1 ]; then
   [ "$answer" = "restore" ] || { echo "aborted"; exit 1; }
 fi
 
-# Runs psql in the db container as the owner role, against the given database.
+# Runs psql in the db container as the owner role, against the given database. -X: no psqlrc,
+# so the first statement of a session is the one given (ALTER EXTENSION ... UPDATE needs that).
 psqlx() {
   local database=$1
   shift
   dc exec -T db sh -c \
-    'PGPASSWORD="$POSTGRES_PASSWORD" exec psql -v ON_ERROR_STOP=1 -q -h 127.0.0.1 -U "$POSTGRES_USER" -d "$0" "$@"' "$database" "$@"
+    'PGPASSWORD="$POSTGRES_PASSWORD" exec psql -X -v ON_ERROR_STOP=1 -q -h 127.0.0.1 -U "$POSTGRES_USER" -d "$0" "$@"' "$database" "$@"
 }
 
 db=$(dc exec -T db sh -c 'printf %s "$POSTGRES_DB"' | tr -d '\r')
@@ -114,11 +122,52 @@ prev="${db}_before_restore"
 failed="${db}_bad_$(date -u +%s)"
 
 echo "restore: checking that the dump is readable"
-# Read the whole stream inside the container: pg_restore -l stops after the table of contents,
-# and an early exit would make the writer fail with SIGPIPE under pipefail.
-if ! read_dump | dc exec -T db sh -c 'pg_restore -l > /dev/null; rc=$?; cat > /dev/null; exit $rc'; then
-  echo "restore: the dump is not readable (pg_restore -l failed), nothing was changed" >&2
+# Reads the table of contents and the one row that names the TimescaleDB version the dump was made
+# with (_timescaledb_catalog.metadata, key timescaledb_version). The rest of the stream is read
+# inside the container: an early exit of pg_restore would make the writer fail with SIGPIPE under
+# pipefail.
+if ! meta=$(read_dump | dc exec -T db sh -c 'pg_restore -a -n _timescaledb_catalog -t metadata -f -; rc=$?; cat > /dev/null; exit $rc'); then
+  echo "restore: the dump is not readable (pg_restore failed), nothing was changed" >&2
   exit 1
+fi
+
+# TimescaleDB restores a dump only into the extension version that made it: the side database gets
+# that version, and is updated to the image's version after the restore. The db image ships the
+# libraries of many older versions; a dump older than all of them cannot be restored here.
+image_tsdb=$(psqlx postgres -At -c "SELECT default_version FROM pg_available_extensions WHERE name = 'timescaledb'" | tr -d '\r')
+dump_tsdb=$(printf '%s\n' "$meta" | awk -F '\t' '$1 == "timescaledb_version" { print $2; exit }' | tr -d '\r')
+if ! [[ $image_tsdb =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+  echo "restore: the db image does not report its TimescaleDB version, nothing was changed" >&2
+  exit 1
+fi
+if [ -z "$dump_tsdb" ]; then
+  echo "restore: the dump does not say which TimescaleDB version made it; restoring it with the image's $image_tsdb" >&2
+  dump_tsdb=$image_tsdb
+fi
+if ! [[ $dump_tsdb =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+  echo "restore: unexpected TimescaleDB version in the dump, nothing was changed" >&2
+  exit 1
+fi
+echo "restore: the dump was made with TimescaleDB $dump_tsdb; this db image runs $image_tsdb"
+if [ "$dump_tsdb" != "$image_tsdb" ]; then
+  if [ "$(printf '%s\n%s\n' "$dump_tsdb" "$image_tsdb" | sort -V | tail -n 1)" = "$dump_tsdb" ]; then
+    echo "restore: the dump was made with TimescaleDB $dump_tsdb, newer than the $image_tsdb of this node's db image. Update this node first (just update), then restore. Nothing was changed." >&2
+    exit 1
+  fi
+  # The versions the image can load: timescaledb-X.Y.Z.so in the PostgreSQL library folder.
+  # shellcheck disable=SC2016 # expanded inside the container
+  shipped=$(dc exec -T db sh -c 'ls "$(pg_config --pkglibdir)"' | tr -d '\r' | sed -n 's/^timescaledb-\([0-9][0-9.]*\)\.so$/\1/p' | sort -V)
+  if ! printf '%s\n' "$shipped" | grep -qxF "$dump_tsdb"; then
+    oldest=$(printf '%s\n' "$shipped" | head -n 1)
+    cat >&2 <<EOF
+restore: the dump was made with TimescaleDB $dump_tsdb, and this db image (TimescaleDB $image_tsdb)
+does not ship that version (it ships ${oldest:-none} to $image_tsdb). A TimescaleDB dump can only be
+restored into the version that made it. Nothing was changed.
+Update the node the dump comes from first (just update there: its migrate step brings the
+extension to the version of its image), take a new dump there (just backup) and restore that one.
+EOF
+    exit 1
+  fi
 fi
 
 # The restore failed before the swap: drop the side database and say that nothing changed.
@@ -146,10 +195,11 @@ EOF
 fi
 
 echo "restore: loading the dump into the side database $side (the live database is not touched)"
-psqlx postgres -c "DROP DATABASE IF EXISTS \"$side\" WITH (FORCE)" -c "CREATE DATABASE \"$side\"" ||
+# From template0: template1 may already hold the extension, at the version it was created with.
+psqlx postgres -c "DROP DATABASE IF EXISTS \"$side\" WITH (FORCE)" -c "CREATE DATABASE \"$side\" TEMPLATE template0" ||
   side_failed "could not create the side database"
-psqlx "$side" -c "CREATE EXTENSION IF NOT EXISTS timescaledb" -c "SELECT timescaledb_pre_restore()" > /dev/null ||
-  side_failed "could not prepare the side database for the restore"
+psqlx "$side" -c "CREATE EXTENSION timescaledb VERSION '$dump_tsdb'" -c "SELECT timescaledb_pre_restore()" > /dev/null ||
+  side_failed "could not prepare the side database for the restore (TimescaleDB $dump_tsdb)"
 # Owners and ACLs are not restored: the roles are re-created by the migration below.
 restore_cmd='PGPASSWORD="$POSTGRES_PASSWORD" exec pg_restore -h 127.0.0.1 -U "$POSTGRES_USER" -d "$0" --no-owner --no-acl --exit-on-error'
 # Podman: pg_restore may stop before the end of the stream, and the compat exec then fails with
@@ -161,6 +211,28 @@ dc exec -T db sh -c "$restore_cmd" "$side" < <(read_dump) ||
   side_failed "pg_restore failed (the dump may be corrupted, or from a newer TimescaleDB)"
 psqlx "$side" -c "SELECT timescaledb_post_restore()" > /dev/null ||
   side_failed "timescaledb_post_restore failed"
+
+# The restored data is at the dump's TimescaleDB version: update it to the image's, as the first
+# statement of a fresh session (psql -X), before the live database is touched. The other sessions
+# of the side database (its TimescaleDB background jobs) are ended first, and a lock it cannot get
+# within 30 s fails the attempt instead of waiting. The update is one transaction.
+if [ "$dump_tsdb" != "$image_tsdb" ]; then
+  echo "restore: updating TimescaleDB in the side database from $dump_tsdb to $image_tsdb"
+  updated=0
+  for attempt in 1 2 3; do
+    psqlx postgres -c "SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity WHERE datname = '$side' AND pid <> pg_backend_pid()" > /dev/null || true
+    # shellcheck disable=SC2016 # expanded inside the container
+    if dc exec -T db sh -c 'PGOPTIONS="-c lock_timeout=30s" PGPASSWORD="$POSTGRES_PASSWORD" exec psql -X -v ON_ERROR_STOP=1 -q -h 127.0.0.1 -U "$POSTGRES_USER" -d "$0" -c "ALTER EXTENSION timescaledb UPDATE"' "$side"; then
+      updated=1
+      break
+    fi
+    echo "restore: the TimescaleDB update did not work (attempt $attempt of 3)" >&2
+    sleep 2
+  done
+  [ "$updated" = 1 ] || side_failed "updating TimescaleDB in the side database from $dump_tsdb to $image_tsdb failed"
+  now_tsdb=$(psqlx "$side" -At -c "SELECT extversion FROM pg_extension WHERE extname = 'timescaledb'" | tr -d '\r') || now_tsdb=""
+  [ "$now_tsdb" = "$image_tsdb" ] || side_failed "TimescaleDB in the side database is at '${now_tsdb:-none}' after the update, not $image_tsdb"
+fi
 
 echo "restore: checking the side database"
 versions=$(psqlx "$side" -At -c "SELECT count(*) FROM alembic_version" 2> /dev/null | tr -d '\r') || versions=""

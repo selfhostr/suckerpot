@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- Database: the TimescaleDB extension now follows the db image. Nothing ran `ALTER EXTENSION timescaledb UPDATE`, so a node kept the extension version it was installed with (for example 2.22.1 on an image that ships 2.31.0), and its dumps could not be restored on a fresh host, for example when moving a node to a split core. The `migrate` service now updates the extension before the migrations when it is older than the image's version: as the first statement of a fresh session, after ending the other sessions of the database, with a lock timeout, retried 3 times. It logs the old and the new version. The update is one transaction: when it fails, nothing is changed and no migration runs. See [The TimescaleDB extension](docs/updates.md#the-timescaledb-extension), which also gives the manual command for v0.16.1 and earlier.
+- Restore: `just restore` restores a dump made with an older TimescaleDB version. The side database gets the extension at the dump's version (read from the dump), the dump is restored, then the extension is updated to the image's version, all before the swap. A dump of a version the image does not ship, or of a newer one, is refused before anything is changed, with what to do.
+- `just status` warns when the TimescaleDB extension is older than the version of the db image.
+
 ## [0.16.1] - 2026-11-28
 
 ### Added

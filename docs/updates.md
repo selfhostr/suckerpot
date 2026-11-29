@@ -42,7 +42,7 @@ On a node split across two hosts (see [Split across two hosts](deployment.md#spl
 4. **Fetch the new code.** It checks out the release tag. In source mode on a branch, it runs `git pull --ff-only` instead. In images mode on a branch that already holds the release (for example `dev` or `main`, ahead of the newest tag), the code stays as it is and only the images change. Git runs under `umask 022` and the tracked files are made readable again afterwards, so the containers can read them (see [unreadable files after an update](#unreadable-files-after-an-update)).
 5. **Update `.env`.** `scripts/env-migrate.sh` adds the secrets and defaults that are new, and never changes a line that already exists. See [settings that are added](#settings-that-are-added).
 6. **Get the new images.** Images mode verifies the signatures and pulls exactly the verified images. Source mode rebuilds from the checkout.
-7. **Restart.** `docker compose up` runs. The `migrate` service applies the database changes first.
+7. **Restart.** `docker compose up` runs. The `migrate` service applies the database changes first. Before the migrations, it brings the TimescaleDB extension to the version of the db image when it is older (see [the TimescaleDB extension](#the-timescaledb-extension)).
 8. **Check the health.** The dashboard must answer on `/healthz`, every service must be healthy, and the API must report the new version.
 9. **Done.** It marks the update as finished in the state file.
 
@@ -211,6 +211,35 @@ Every update takes a dump with the `backup` service before it changes anything. 
 If the backup fails, the update stops and nothing is changed. You can list the dumps with `just backups`.
 
 Migrations are forward-only. A new release may change the database in a way that the old code cannot read. That is why the rollback restores the dump, and does not try to undo migrations.
+
+## The TimescaleDB extension
+
+The db image ships one TimescaleDB version as its default, plus the libraries of many older ones. A database keeps the extension version it was created with until `ALTER EXTENSION timescaledb UPDATE` runs, even after the image moved on. Up to v0.16.1 nothing ran it, so a node installed long ago could still run, for example, TimescaleDB 2.22 on an image that ships 2.31. Its dumps could then not be restored on a fresh host (a TimescaleDB dump restores only into the version that made it), and it missed the fixes of every newer version.
+
+In later releases, the `migrate` service updates the extension before the migrations, on every `just update`, `just up` and restore:
+
+- only when the installed version is older than the image's default version (`migrate` logs `TimescaleDB extension updated from 2.22.1 to 2.31.0`);
+- as the database owner, as the first statement of a fresh session, as TimescaleDB requires. It first ends the other sessions of the database (ingest, the API, the TimescaleDB background jobs). They reconnect by themselves, and ingest acknowledges events only after they are stored, so nothing is lost. During an update these services are being restarted anyway;
+- with a lock timeout of 30 s, retried 3 times, so a busy database makes it fail instead of hang.
+
+The update is one transaction. If it fails, the extension stays at its old version, `migrate` exits with an error that names both versions, no migration runs, and the update stops like any other failed migration ([rollback](#rollback) as usual).
+
+`just status` warns when the extension is older than the image's version (`Database the TimescaleDB extension is at ...`). To update it at once, run `docker compose run --rm migrate`.
+
+### Update the extension by hand (v0.16.1 and earlier)
+
+On v0.16.1 and earlier, `migrate` does not update the extension. To do it by hand: take a dump, stop the services that use the database, end the remaining sessions, update the extension as the first statement of a new `psql -X` session, check the version, then start the services again:
+
+```bash
+just backup
+docker compose stop ingest api backup
+docker compose exec -T db sh -c 'PGPASSWORD="$POSTGRES_PASSWORD" exec psql -X -q -h 127.0.0.1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid()"'
+docker compose exec -T db sh -c 'PGOPTIONS="-c lock_timeout=30s" PGPASSWORD="$POSTGRES_PASSWORD" exec psql -X -v ON_ERROR_STOP=1 -h 127.0.0.1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "ALTER EXTENSION timescaledb UPDATE"'
+docker compose exec -T db sh -c 'PGPASSWORD="$POSTGRES_PASSWORD" exec psql -X -h 127.0.0.1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "\dx timescaledb"'
+docker compose start ingest api backup
+```
+
+The `ALTER` is one transaction: if it fails (for example `lock timeout`, when a session took a lock again), nothing was changed. End the sessions and run the `ALTER` again (the third and fourth commands), or just start the services (the last command).
 
 ## The state file
 
@@ -400,6 +429,7 @@ If `checkout` and `running` differ, the stack has not been restarted since the u
 | `the api reports version ... but ... was expected`. | The new images did not start. Run `docker compose ps` and `docker compose logs api`. |
 | `could not fetch tags from the remote`. | The update uses the tags already on this host. Check the network, then run `git fetch --tags`. |
 | `Permission denied` on a file of the checkout (for example `/app/migrations/versions/...` in the `migrate` container), or a script that is `0700`. | The files were unreadable for the containers. See [unreadable files after an update](#unreadable-files-after-an-update). |
+| `updating the TimescaleDB extension from X to Y failed` (in `docker compose logs migrate`). | Nothing was changed: the database still runs X. If the reason is a lock, a session kept the database busy: run `docker compose run --rm migrate` again. Otherwise read [the TimescaleDB extension](#the-timescaledb-extension). |
 | `the dump ... is no longer in the backups volume`. | The rollback cannot run. Only the newest two pre-update dumps are kept. Run `just backups` to see what is left. If you need the data of another dump, restore it by hand with `just restore volume:<name>`. |
 
 ### Unreadable files after an update
