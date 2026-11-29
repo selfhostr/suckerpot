@@ -446,6 +446,14 @@ Newest entries at the bottom. One entry per milestone or significant step: date,
 - The participant installer asks its questions first (consent, node name, country checked against a local GeoIP database only), then runs alone with a progress bar and a log.
 - The ingest image gets `python -m ingest.network.cli update`, used by `participant.sh set-name` and `set-country`. No API change, no database change and no migration.
 
+## 2026-11-29: v0.16.3 (migration feedback: hub VPN, restore on a fresh host, Proxmox, intel timeout)
+
+- Five pull requests since v0.16.2 (#218 to #222). The details are in `CHANGELOG.md`.
+- Found while moving the production node to separate VMs: a hub behind a node's public IP now has its own VPN egress and fails closed without it; restore works on a fresh host; scripts read `.env` without `just`; `update.sh --images` switches a source install to the signed images; Proxmox `--deny-from` and core admin port 22.
+- The intel candidate query no longer times out on busy nodes; legacy bloom indexes are rebuilt in the background after a TimescaleDB update.
+- Code review follow-ups: hubproxy allow-list limits, trap packs across feed sites, event dedup after a retried XADD.
+- No schema migration.
+
 ## 2026-11-29: v0.16.2 (TimescaleDB extension update)
 
 - One pull request since v0.16.1 (#216). The details are in `CHANGELOG.md`.
