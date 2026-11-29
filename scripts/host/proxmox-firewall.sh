@@ -12,7 +12,8 @@
 #   --vmid N           the VM (digits, 100 and up)
 #   --gateway ADDR     the LAN gateway and DNS the VM needs (IPv4 or IPv6 address)
 #   --admin-port N     the port of the VM's admin SSH: the port you chose with
-#                      scripts/move-admin-ssh.sh. There is no default
+#                      scripts/move-admin-ssh.sh. There is no default. A sensor port is refused,
+#                      except with --role core (a core runs no sensor)
 #   --admin-from CIDR  who may reach the admin port (an address or a CIDR, never /0)
 # Options:
 #   --gateway-all      let the VM reach EVERY port of the gateway. Without it the gateway
@@ -47,6 +48,14 @@
 #   --link-port N      with --role: the WireGuard UDP port the core listens on (default 51820)
 #   --open-out         with --role sensors: keep policy_out ACCEPT (the strict outbound policy
 #                      below is the default for the sensors VM)
+#   --deny-from ADDR   a host that may reach nothing on the VM, such as the hub VM on the core's
+#                      LAN (address or CIDR, IPv4 or IPv6, repeat it): IN DROP of everything from
+#                      it, before any IN ACCEPT, so --admin-from and --private-from no longer
+#                      cover it. Any role. Refused when it covers --admin-from, a --private-from,
+#                      a --link-peer or an --allow-ping-from
+#   --allow-ping-from ADDR
+#                      with --role core: another source that may ping the core (address or CIDR,
+#                      repeat it). The admin network may always ping it (see core below)
 #   --apply            write the file (needs root on a Proxmox node). Default is a dry run
 #   --replace          with --apply: also drop rules and options this script did not generate
 #   --set-nic-firewall with --apply: run `qm set` to put firewall=1 on the VM's NICs that lack
@@ -87,14 +96,20 @@
 #              to the internet. Everything else new from the VM is dropped. Answers to the
 #              connections attackers open are established traffic and pass
 #     core     policy_in DROP: only what is accepted below reaches the core (the admin port, the
-#              private ports, WireGuard from the sensors VM). First: OUT DROP to each --link-peer
-#              (the core never opens a connection to the sensors VM; the replies of the tunnel are
-#              established traffic, which Proxmox accepts before these rules, so the sensors VM
-#              must be the side that initiates: Endpoint and PersistentKeepalive in its WireGuard
-#              settings). Before the admin rules: IN ACCEPT of udp from each --link-peer on
-#              --link-port, then IN DROP of everything else from it, so the listed addresses
-#              reach neither the admin SSH nor a private port, even when --admin-from or
-#              --private-from covers them
+#              private ports, WireGuard from the sensors VM, ping). First: OUT DROP to each
+#              --link-peer (the core never opens a connection to the sensors VM; the replies of
+#              the tunnel are established traffic, which Proxmox accepts before these rules, so
+#              the sensors VM must be the side that initiates: Endpoint and PersistentKeepalive
+#              in its WireGuard settings). Before the admin rules: IN ACCEPT of udp from each
+#              --link-peer on --link-port, then IN DROP of everything else from it, so the listed
+#              addresses reach neither the admin SSH nor a private port, even when --admin-from
+#              or --private-from covers them. Then IN ACCEPT of ping (echo-request: icmp for an
+#              IPv4 source, icmpv6 for an IPv6 one) from --admin-from and each --allow-ping-from.
+#              Other ICMP needs no rule: errors about a connection (unreachable, packet too big,
+#              time exceeded) are related traffic and IPv6 neighbour discovery is the ndp option,
+#              both accepted by Proxmox before these rules
+#   --deny-from, any role: IN DROP -source ADDR, before the first IN ACCEPT (on a core, before
+#              the WireGuard accept)
 #   [IPSET ipfilter-<nic>]  with --vm-addr: the addresses of the VM; it filters that NIC
 #
 # Safety: a dry run changes nothing. --apply backs the current file up to
@@ -122,7 +137,8 @@
 set -euo pipefail
 
 # The sensors' default host ports (.env.example, *_HOST_PORT). A private port or the admin port
-# on one of them would block a sensor or expose the admin SSH, so they are refused.
+# on one of them would block a sensor or expose the admin SSH, so they are refused (the admin
+# port is allowed on a core, which runs no sensor).
 SENSOR_PORTS="22 23 80 443 445 1433 2375 3306 3389 5000 5001 5060 5555 6379"
 MARK="SuckerPot:"
 # What the VM may not reach, whatever the protocol: RFC 1918, CGNAT, link-local, IPv6 unique
@@ -256,6 +272,34 @@ check_source() { # option value: an address or a CIDR that is not "everyone"
 
 in_list() { [[ " $2 " == *" $1 "* ]]; }
 
+# Whether the address or CIDR $1 lies inside the address or CIDR $2 (same family). Both are
+# valid by now. python3's ipaddress decides when it exists (it is on Proxmox); without it, IPv4 is
+# computed here and IPv6 falls back to the same text.
+net_within() { # inner outer
+  local res inner=${1%%/*} outer=${2%%/*} il ol mask
+  if command -v python3 > /dev/null 2>&1; then
+    res=$(python3 -I -c '
+import ipaddress, sys
+a = ipaddress.ip_network(sys.argv[1], strict=False)
+b = ipaddress.ip_network(sys.argv[2], strict=False)
+print("yes" if a.version == b.version and a.subnet_of(b) else "no")
+' "$1" "$2" 2> /dev/null) || res=""
+    case $res in
+      yes) return 0 ;;
+      no) return 1 ;;
+    esac
+  fi
+  if valid_ipv4 "$inner" && valid_ipv4 "$outer"; then
+    il=$(net_len "$1")
+    ol=$(net_len "$2")
+    ((il >= ol)) || return 1
+    mask=$(((0xFFFFFFFF << (32 - ol)) & 0xFFFFFFFF))
+    ((($(ipv4_int "$inner") & mask) == ($(ipv4_int "$outer") & mask)))
+  else
+    [ "$1" = "$2" ]
+  fi
+}
+
 ipv4_int() {
   local IFS=. a b c d
   read -r a b c d <<< "$1"
@@ -336,6 +380,8 @@ role=""
 link_peers=()
 link_port=""
 open_out=0
+deny_from=()
+ping_from=()
 apply=0
 replace=0
 set_nic=0
@@ -346,7 +392,7 @@ once() { [ -z "$2" ] || bad "$1 was given twice"; }
 
 while [ "$#" -gt 0 ]; do
   case $1 in
-    --vmid | --gateway | --admin-port | --admin-from | --allow-out | --private-port | --private-from | --vm-addr | --vm-nic | --dns | --role | --link-peer | --link-port)
+    --vmid | --gateway | --admin-port | --admin-from | --allow-out | --private-port | --private-from | --vm-addr | --vm-nic | --dns | --role | --link-peer | --link-port | --deny-from | --allow-ping-from)
       need_value "$@"
       case $1 in
         --vmid) once "$1" "$vmid" && vmid=$2 ;;
@@ -362,6 +408,8 @@ while [ "$#" -gt 0 ]; do
         --vm-addr) vm_addrs+=("$2") ;;
         --private-port) private_ports+=("$2") ;;
         --private-from) private_from+=("$2") ;;
+        --deny-from) deny_from+=("$2") ;;
+        --allow-ping-from) ping_from+=("$2") ;;
       esac
       shift 2
       ;;
@@ -415,6 +463,7 @@ if [ "$undo" = 1 ]; then
     [ "${#dns_hosts[@]}" -eq 0 ] &&
     [ "${#vm_addrs[@]}" -eq 0 ] && [ "${#private_ports[@]}" -eq 0 ] &&
     [ "${#private_from[@]}" -eq 0 ] &&
+    [ "${#deny_from[@]}" -eq 0 ] && [ "${#ping_from[@]}" -eq 0 ] &&
     [ "$private_from_admin$gateway_all$apply$replace$set_nic" = 00000 ]; } ||
     bad "--undo takes only --vmid"
 else
@@ -423,7 +472,9 @@ else
   [ -n "$admin_from" ] || bad "--admin-from is required (an address or CIDR that may reach the admin port)"
   check_addr --gateway "$gateway"
   valid_port "$admin_port" || bad "--admin-port must be a whole number from 1 to 65535"
-  in_list "$admin_port" "$SENSOR_PORTS" && bad "--admin-port $admin_port is a sensor port ($SENSOR_PORTS)"
+  if [ "$role" != core ] && in_list "$admin_port" "$SENSOR_PORTS"; then
+    bad "--admin-port $admin_port is a sensor port ($SENSOR_PORTS); only --role core, which runs no sensor, may use one"
+  fi
   check_source --admin-from "$admin_from"
   warn_wide --admin-from "$admin_from"
   for a in ${allow_out[@]+"${allow_out[@]}"}; do
@@ -439,6 +490,12 @@ else
     warn_wide --private-from "$a"
   done
   for a in ${dns_hosts[@]+"${dns_hosts[@]}"}; do check_addr --dns "$a"; done
+  for a in ${ping_from[@]+"${ping_from[@]}"}; do
+    check_source --allow-ping-from "$a"
+    warn_wide --allow-ping-from "$a"
+  done
+  [ "${#ping_from[@]}" -eq 0 ] || [ "$role" = core ] ||
+    bad "--allow-ping-from needs --role core (the other roles accept ping already: policy_in ACCEPT)"
   for a in ${vm_addrs[@]+"${vm_addrs[@]}"}; do check_vm_addr "$a"; done
   if [ "${#vm_addrs[@]}" -gt 0 ]; then
     vm_nic=${vm_nic:-net0}
@@ -482,6 +539,20 @@ else
       ;;
     *) bad "--role must be all, core or sensors" ;;
   esac
+  # After the role checks: --link-peer is a list of valid addresses by now.
+  for a in ${deny_from[@]+"${deny_from[@]}"}; do
+    check_source --deny-from "$a"
+    net_within "$admin_from" "$a" && bad "--deny-from $a covers --admin-from $admin_from: it would cut your admin SSH"
+    for o in ${private_from[@]+"${private_from[@]}"}; do
+      net_within "$o" "$a" && bad "--deny-from $a covers --private-from $o: that host could no longer reach the private ports"
+    done
+    for o in ${link_peers[@]+"${link_peers[@]}"}; do
+      net_within "$o" "$a" && bad "--deny-from $a covers --link-peer $o: it would cut the WireGuard tunnel"
+    done
+    for o in ${ping_from[@]+"${ping_from[@]}"}; do
+      net_within "$o" "$a" && bad "--deny-from $a covers --allow-ping-from $o: drop one of them"
+    done
+  done
 fi
 
 for t in diff cmp awk sort timeout; do
@@ -769,12 +840,31 @@ build() {
     rule "OUT ACCEPT -p tcp -dport 443" "HTTPS to the internet: images, git, Sigstore, OS updates (strict outbound policy)"
     rule "OUT ACCEPT -p tcp -dport 80" "HTTP to the internet: OS package mirrors (strict outbound policy)"
   fi
+  # Before every IN ACCEPT: a denied host reaches nothing, whatever source the accepts name.
+  seen=" "
+  for r in ${deny_from[@]+"${deny_from[@]}"}; do
+    [[ $seen != *" $r "* ]] || continue
+    seen="$seen$r "
+    rule "IN DROP -source $r" "a host that may reach nothing on this VM (--deny-from)"
+  done
   if [ "$role" = core ]; then
     for r in "${link_peers[@]}"; do
       rule "IN ACCEPT -source $r -p udp -dport $link_port" "WireGuard from the sensors VM of the split node"
     done
     for r in "${link_peers[@]}"; do
       rule "IN DROP -source $r" "nothing else from the sensors VM (split node)"
+    done
+    # policy_in DROP would drop ping too: echo requests from the admin network and the
+    # --allow-ping-from sources, each in its own address family.
+    seen=" "
+    for r in "$admin_from" ${ping_from[@]+"${ping_from[@]}"}; do
+      [[ $seen != *" $r "* ]] || continue
+      seen="$seen$r "
+      if valid_ipv4 "${r%%/*}"; then
+        rule "IN ACCEPT -source $r -p icmp -icmp-type echo-request" "ping from a trusted network (policy_in DROP)"
+      else
+        rule "IN ACCEPT -source $r -p icmpv6 -icmp-type echo-request" "ping from a trusted network (policy_in DROP)"
+      fi
     done
   fi
   rule "IN ACCEPT -source $admin_from -p tcp -dport $admin_port" "admin SSH from the management network"
@@ -937,7 +1027,7 @@ report_checks() {
   fi
   [ -z "$ipf_problem" ] || warn "$ipf_problem"
   if [ "$role" = core ] && [ "${#private_ports[@]}" -eq 0 ]; then
-    warn "--role core sets policy_in DROP: only the admin port and WireGuard from the sensors VM answer. Add the dashboard port with --private-port (and --private-from or --private-from-admin) if you reach it through this VM's address"
+    warn "--role core sets policy_in DROP: only the admin port, ping from the admin network and WireGuard from the sensors VM answer. Add the dashboard port with --private-port (and --private-from or --private-from-admin) if you reach it through this VM's address"
   fi
   if [ "$role" = sensors ] && [ "$open_out" = 1 ]; then
     warn "--open-out: the sensors VM may open connections to any public address and port. Only the LAN, the core and link-local addresses are dropped"

@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- `proxmox-firewall.sh --deny-from ADDR` (repeat it, any role): drops everything from that host before the first accept, so it reaches nothing on the VM even when `--admin-from` covers it, for example the hub VM on the core's LAN. It is refused when it covers `--admin-from`, a `--private-from`, a `--link-peer` or an `--allow-ping-from`.
+- `proxmox-firewall.sh --role core` answers ping: ICMP echo (ICMPv6 for an IPv6 source) from `--admin-from` and from each new `--allow-ping-from ADDR`. `policy_in: DROP` dropped it before. Role `all` writes the same file as before.
+
+### Fixed
+
+- `proxmox-firewall.sh --role core` accepts a sensor port, such as 22, as `--admin-port`: a core runs no sensor. The other roles still refuse it.
+
 ## [0.16.2] - 2026-11-29
 
 ### Fixed
