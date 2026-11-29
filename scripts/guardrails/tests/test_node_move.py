@@ -153,7 +153,9 @@ POSTDATA = (
 )
 
 
-def _restore_roles(sb: Sandbox, postdata: str, env: str = "", existing: str = "") -> tuple[int, str]:
+def _restore_roles(
+    sb: Sandbox, postdata: str, env: str = "", existing: str = ""
+) -> tuple[int, str]:
     (sb.shim / "docker").rename(sb.shim / "docker.orig")
     (sb.shim / "docker").write_text(DB_WRAPPER)
     (sb.shim / "docker").chmod(0o755)
@@ -171,7 +173,9 @@ def _created(sb: Sandbox) -> list[str]:
 
 
 def test_restore_creates_only_the_nodes_missing_roles(sandbox: Sandbox) -> None:
-    rc, out = _restore_roles(sandbox, POSTDATA.format(api="suckerpot_api"), existing="suckerpot_ingest")
+    rc, out = _restore_roles(
+        sandbox, POSTDATA.format(api="suckerpot_api"), existing="suckerpot_ingest"
+    )
     assert rc == 1 and "could not create the side database" in out
     assert "creating the missing database role suckerpot_api" in out
     created = _created(sandbox)
@@ -179,7 +183,7 @@ def test_restore_creates_only_the_nodes_missing_roles(sandbox: Sandbox) -> None:
 
 
 def test_restore_takes_the_role_names_from_env_file(sandbox: Sandbox) -> None:
-    rc, out = _restore_roles(
+    _rc, out = _restore_roles(
         sandbox, POSTDATA.format(api="dash_ro"), env="POSTGRES_API_USER=dash_ro\n"
     )
     assert "creating the missing database role dash_ro" in out
@@ -195,7 +199,7 @@ def test_restore_refuses_a_missing_role_that_is_not_the_nodes(sandbox: Sandbox) 
 
 
 def test_restore_accepts_a_foreign_role_that_already_exists(sandbox: Sandbox) -> None:
-    rc, out = _restore_roles(sandbox, POSTDATA.format(api="legacy"), existing="legacy")
+    _rc, out = _restore_roles(sandbox, POSTDATA.format(api="legacy"), existing="legacy")
     assert "not one of this node's roles" not in out
     assert [c for c in _created(sandbox) if "suckerpot_ingest" in c]
 
@@ -207,7 +211,9 @@ def test_restore_refuses_a_reserved_pg_role(sandbox: Sandbox) -> None:
 
 
 def test_restore_refuses_a_bad_volume_prefix(sandbox: Sandbox) -> None:
-    sandbox.write_env(BASE_ENV.replace("SUCKERPOT_VOLUME_PREFIX=demo", "SUCKERPOT_VOLUME_PREFIX=../x"))
+    sandbox.write_env(
+        BASE_ENV.replace("SUCKERPOT_VOLUME_PREFIX=demo", "SUCKERPOT_VOLUME_PREFIX=../x")
+    )
     proc = sandbox.run("scripts/restore-db.sh", "--yes", "latest")
     assert proc.returncode == 2
     assert "SUCKERPOT_VOLUME_PREFIX must match" in proc.stderr
@@ -251,7 +257,9 @@ def test_link_init_verifies_and_pulls_a_missing_valkey_image(sandbox: Sandbox) -
     # certificate, so link-init stops after that; the order is what matters here).
     calls = sandbox.calls()
     pull = calls.index("verify-images --pull --only redis v0.16.2")
-    assert any("--entrypoint /bin/sh ghcr.io/selfhostr/suckerpot-redis:v0.16.2" in c for c in calls[pull:])
+    assert any(
+        "--entrypoint /bin/sh ghcr.io/selfhostr/suckerpot-redis:v0.16.2" in c for c in calls[pull:]
+    )
     assert "not on this host yet" not in proc.stderr
 
 
@@ -327,7 +335,8 @@ def _source_env(sb: Sandbox) -> None:
     # A source install has no image prefix and no version in .env.
     sb.write_env(
         "\n".join(
-            line for line in UPDATE_ENV.replace("images", "source").splitlines()
+            line
+            for line in UPDATE_ENV.replace("images", "source").splitlines()
             if not line.startswith("SUCKERPOT_VERSION=")
         )
         + "\n"
@@ -369,9 +378,10 @@ def test_update_images_on_an_images_node_changes_nothing_more(sandbox: Sandbox) 
     rc, out = run_update(sandbox, "--yes", "--images")
     assert rc == 0, out
     assert "already runs the release images" in out
-    assert '"switched_to_images": "0"' in (
-        sandbox.root / ".suckerpot-state" / "last-update.json"
-    ).read_text()
+    assert (
+        '"switched_to_images": "0"'
+        in (sandbox.root / ".suckerpot-state" / "last-update.json").read_text()
+    )
 
 
 def test_update_images_is_refused_with_skip_verify(sandbox: Sandbox) -> None:
