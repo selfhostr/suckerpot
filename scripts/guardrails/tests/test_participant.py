@@ -161,6 +161,7 @@ def test_dashboard_never_uses_a_sensor_port_or_the_admin_port() -> None:
     [
         "suckerpot-hub.selfhostr.io:443",
         "suckerpot-hub.selfhostr.io:443,suckerpot-feeds.selfhostr.io:443",
+        "suckerpot-hub.selfhostr.io:443,suckerpot-feeds.selfhostr.io:443,suckerpot-hub.selfhostr.io:443",
     ],
 )
 def test_allow_list_accepts_the_defaults(value: str) -> None:

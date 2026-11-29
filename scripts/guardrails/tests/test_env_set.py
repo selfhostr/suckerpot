@@ -426,3 +426,51 @@ def test_migrate_rebuilds_the_hubproxy_allow_list_of_a_direct_participant(
     sandbox.write_env(BASE_ENV + f"EGRESS_MODE=direct\nHUBPROXY_ALLOW={hub},{feed}\n")
     assert sandbox.run("scripts/env-migrate.sh").returncode == 0
     assert parse_env(sandbox.root / ".env")["HUBPROXY_ALLOW"] == f"{hub},hub.example.com:443"
+
+
+def test_set_refuses_a_hub_list_that_repeats_a_host(sandbox: Sandbox) -> None:
+    """Ingest refuses such a list and the network would quietly stay off."""
+    sandbox.write_env(BASE_ENV)
+    proc = sandbox.run(
+        "scripts/env-set.sh", "set", "NETWORK_HUB_URL=https://hub.example.org,https://hub.example.org:8443"
+    )  # fmt: skip
+    assert proc.returncode != 0
+    assert "same host" in proc.stderr
+    assert (sandbox.root / ".env").read_text() == BASE_ENV
+
+
+def _direct_participant(sandbox: Sandbox, extra: str = "") -> str:
+    defaults = (ROOT / "config" / "network-defaults.env").read_text(encoding="utf-8")
+    (sandbox.root / "config").mkdir(exist_ok=True)
+    (sandbox.root / "config" / "network-defaults.env").write_text(defaults, encoding="utf-8")
+    hub, feed = "suckerpot-hub.selfhostr.io:443", "suckerpot-feeds.selfhostr.io:443"
+    text = (
+        BASE_ENV
+        + f"EGRESS_MODE=direct\nNETWORK_FEED_ENABLED=true\n{extra}HUBPROXY_ALLOW={hub},{feed}\n"
+    )
+    sandbox.write_env(text)
+    return text
+
+
+def test_set_hub_list_rebuilds_the_allow_list_of_a_direct_participant(
+    sandbox: Sandbox, parse_env: Callable[[Path], dict[str, str]]
+) -> None:
+    """Three hubs and three feed sites fit the six hosts hubproxy accepts."""
+    feeds = "https://f1.example.org/v1,https://f2.example.org/v1,https://f3.example.org/v1"
+    _direct_participant(sandbox, f"NETWORK_FEED_URL={feeds}\n")
+    hubs = "https://h1.example.org,https://h2.example.org,https://h3.example.org"
+    proc = sandbox.run("scripts/env-set.sh", "set", f"NETWORK_HUB_URL={hubs}")
+    assert proc.returncode == 0, proc.stderr
+    allow = parse_env(sandbox.root / ".env")["HUBPROXY_ALLOW"].split(",")
+    assert allow == [f"{n}.example.org:443" for n in ("h1", "h2", "h3", "f1", "f2", "f3")]
+    assert "HUBPROXY_ALLOW" in proc.stdout
+
+
+def test_set_refuses_more_hub_and_feed_hosts_than_hubproxy_allows(sandbox: Sandbox) -> None:
+    feeds = ",".join(f"https://f{i}.example.org/v1" for i in range(1, 5))  # edited by hand
+    text = _direct_participant(sandbox, f"NETWORK_FEED_URL={feeds}\n")
+    hubs = "https://h1.example.org,https://h2.example.org,https://h3.example.org"
+    proc = sandbox.run("scripts/env-set.sh", "set", f"NETWORK_HUB_URL={hubs}")
+    assert proc.returncode != 0
+    assert "at most 6" in proc.stderr
+    assert (sandbox.root / ".env").read_text() == text

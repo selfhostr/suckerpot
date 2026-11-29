@@ -68,6 +68,39 @@ hub_url_list_ok() {
   [ "$n" -ge 1 ] && [ "$n" -le 3 ]
 }
 
+# Succeeds when no two URLs of the list share a host (ingest refuses such a list, and the network
+# would quietly stay off).
+hub_hosts_distinct() {
+  local item host seen=,
+  IFS=, read -r -a _items <<< "$1"
+  for item in "${_items[@]}"; do
+    host=$(url_host "$item")
+    case $seen in *",$host,"*) return 1 ;; esac
+    seen="$seen$host,"
+  done
+  return 0
+}
+
+# A participant without a VPN reaches only the hosts of HUBPROXY_ALLOW: after a change of the hub
+# URLs or of the feed switch, rebuild it as env-migrate and the installer do. Puts .env back and
+# stops when the hub and feed hosts together are more than hubproxy accepts.
+refresh_hubproxy_allow() {
+  local allow wanted feeds=0 why
+  allow=$(env_get HUBPROXY_ALLOW)
+  [ "$(env_get EGRESS_MODE)" = direct ] && [ -n "$allow" ] || return 0
+  [ "$(env_get NETWORK_FEED_ENABLED false)" != true ] || feeds=1
+  if ! wanted=$(hubproxy_allow "$feeds" 2> /dev/null); then
+    why=$(hubproxy_allow "$feeds" 2>&1 > /dev/null || true)
+    cp "$backup" .env
+    chmod 600 .env
+    die "${why:-could not read the hub address}; .env was left as it was. Use at most $HUBPROXY_MAX_ALLOW distinct hub and feed hosts in all"
+  fi
+  if [ "$wanted" != "$allow" ]; then
+    env_set_line .env HUBPROXY_ALLOW "$wanted"
+    echo "env-set: HUBPROXY_ALLOW now allows the hub and feed hosts"
+  fi
+}
+
 cmd=${1:-}
 [ $# -gt 0 ] && shift
 
@@ -128,7 +161,10 @@ case $cmd in
         *_HOST_PORT | DASHBOARD_PORT)
           [[ $value =~ ^[0-9]{1,5}$ ]] && [ "$value" -ge 1 ] && [ "$value" -le 65535 ] || die "$key must be a port number"
           ;;
-        NETWORK_HUB_URL) [ -z "$value" ] || hub_url_list_ok "$value" || die "NETWORK_HUB_URL must be https://<public DNS name>[:port], or a comma-separated list of 1 to 3 (primary first; no IP address, no local name)" ;;
+        NETWORK_HUB_URL)
+          [ -z "$value" ] || hub_url_list_ok "$value" || die "NETWORK_HUB_URL must be https://<public DNS name>[:port], or a comma-separated list of 1 to 3 (primary first; no IP address, no local name)"
+          hub_hosts_distinct "$value" || die "NETWORK_HUB_URL names the same host twice; each hub needs its own host"
+          ;;
         NETWORK_HUB_KEY) [ -z "$value" ] || [[ $value =~ ^[A-Za-z0-9_-]{43}(,[A-Za-z0-9_-]{43}){0,3}$ ]] || die "NETWORK_HUB_KEY must be 1 to 4 comma-separated keys of 43 base64url characters" ;;
       esac
       keys+=("$key")
@@ -138,6 +174,7 @@ case $cmd in
     for i in "${!keys[@]}"; do
       env_set_line .env "${keys[$i]}" "${values[$i]}"
     done
+    case " ${keys[*]} " in *" NETWORK_HUB_URL "* | *" NETWORK_FEED_ENABLED "*) refresh_hubproxy_allow ;; esac
     apply_checked
     echo "env-set: updated ${keys[*]}"
     for k in "${keys[@]}"; do

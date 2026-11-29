@@ -579,10 +579,15 @@ network_urls() {
   printf '%s' "$urls"
 }
 
+# The most hosts hubproxy accepts in HUBPROXY_ALLOW (hubproxy/config.py MAX_ALLOW): up to 3 hub
+# hosts and 3 feed hosts (MAX_URLS each), identical hosts counted once.
+HUBPROXY_MAX_ALLOW=6
+
 # Prints the HUBPROXY_ALLOW value: the hub hosts, plus the feed hosts when $1 is 1. The hub and
 # feed URLs come from .env when set there, else from the shipped defaults (standby included).
+# Fails, with the reason on stderr, when the distinct hosts are more than HUBPROXY_MAX_ALLOW.
 hubproxy_allow() {
-  local out="" url host kind
+  local out="" url host kind n=0
   for kind in NETWORK_HUB_URL NETWORK_FEED_URL; do
     [ "$kind" = NETWORK_HUB_URL ] || [ "${1:-0}" = 1 ] || continue
     local found=0
@@ -594,9 +599,14 @@ hubproxy_allow() {
       found=1
       case ",$out," in *",$host:443,"*) continue ;; esac
       out="${out:+$out,}$host:443"
+      n=$((n + 1))
     done
     [ "$found" = 1 ] || return 1
   done
+  if [ "$n" -gt "$HUBPROXY_MAX_ALLOW" ]; then
+    echo "the hub and feed URLs name $n distinct hosts; hubproxy allows at most $HUBPROXY_MAX_ALLOW" >&2
+    return 1
+  fi
   printf '%s' "$out"
 }
 

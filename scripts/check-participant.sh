@@ -54,10 +54,12 @@ if [ "$profiles" = direct ]; then
     err "HUBPROXY_ALLOW is empty (hubproxy refuses to start without an allow list)"
   else
     count=0
+    seen=,
     old_ifs=$IFS
     IFS=,
     for entry in $allow; do
-      count=$((count + 1))
+      # Identical hosts count once, as in hubproxy.
+      case $seen in *",$entry,"*) ;; *) count=$((count + 1)) && seen="$seen$entry," ;; esac
       case $entry in
         *[!a-z0-9.:-]* | "" | .* | *..* | *-.* | *.-*) err "HUBPROXY_ALLOW has a malformed entry (lowercase DNS names with :443 only)" ;;
         *:443) ;;
@@ -79,7 +81,8 @@ if [ "$profiles" = direct ]; then
       esac
     done
     IFS=$old_ifs
-    [ "$count" -le 4 ] || err "HUBPROXY_ALLOW has more than 4 entries"
+    # hubproxy MAX_ALLOW: up to 3 hub hosts and 3 feed hosts.
+    [ "$count" -le 6 ] || err "HUBPROXY_ALLOW has more than 6 hosts"
   fi
 else
   case $proxy in "" | http://vpn:8888) ;; *) err "EGRESS_PROXY_URL must be http://vpn:8888 with a VPN" ;; esac
