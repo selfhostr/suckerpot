@@ -299,8 +299,9 @@ What this means for your node:
 - If the hubs only answer "slow down" (rate limited), your node asks again within about five minutes; after a real outage the wait grows up to 30 minutes.
 - When no hub is in use, `./scripts/status.sh` shows your node's fence (`Fence: epoch N`) and what each hub answered. If the hub operators announce that a hub was rebuilt from scratch with a lower epoch, your node refuses it until you clear the fence: `just hub-epochs-reset` (or `docker compose exec ingest python -m ingest.network.cli hub-epochs reset` then `docker compose restart ingest`; `--key KEY` clears one hub key only, `hub-epochs show` lists them). Do this only on the operators' word: the fence is what keeps your node away from a stale hub.
 - `./scripts/status.sh` (and `--json`, key `hub_in_use`) and the **Your node** card on the Network page show which hub your node uses: the primary or the standby, its host, its epoch, and when it last switched since ingest started. With one hub they show nothing more than before.
-- The feed lists work the same way: your node takes them from the first feed site that serves a valid, signed, not older copy.
-- A participant without a VPN needs the standby's host names in its `hubproxy` allow-list; an update adds them.
+- The feed lists and trap packs work the same way: your node reads every feed site and takes the valid, signed copy with the highest serial, so a frozen old hub that still serves its last copy never hides a newer one.
+- A participant without a VPN needs the standby's host names in its `hubproxy` allow-list; an update adds them, and so does `just set NETWORK_HUB_URL=...`. The allow-list holds at most six host names (up to three hubs and three feed sites).
+- If a check finds that the hub in use claims to be active with a lower epoch than one your node has seen, and no hub at that epoch answers, your node stops using it and waits for a hub that meets the fence, rather than keep sending to an old hub that came back without its fence.
 
 ```{note}
 **The standby operator holds a full copy of the hub's data**: node keys, pseudonyms, countries, enrolment days, 14 days of observations per node, report texts. The same rules apply as to the hub (no client address stored or logged, see `hub/README.md`). It also means that a seizure of either host gives away what a seizure of the hub would.
