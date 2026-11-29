@@ -123,6 +123,97 @@ def test_policy_roles_of_a_dump_without_policies_is_empty() -> None:
     assert _policy_roles("CREATE INDEX i ON public.events USING btree (ts);\n") == []
 
 
+# A fake db for restore-db.sh, up to the side database (which it refuses to create, so the script
+# stops there with "nothing was changed"): answers the queries the role step needs.
+DB_WRAPPER = r"""#!/bin/sh
+case "$*" in
+  "compose exec -T db sh -c"*)
+    echo "docker $*" >> "$SHIM_LOG"
+    case "$*" in
+      *'printf %s "$POSTGRES_DB"'*) printf suckerpot ;;
+      *"pg_restore -a -n _timescaledb_catalog"*) cat > /dev/null; printf 'timescaledb_version\t2.31.0\n' ;;
+      *"pg_restore --section=post-data"*) cat > /dev/null; cat "$SHIM_DIR/postdata" ;;
+      *pg_available_extensions*) echo 2.31.0 ;;
+      *"FROM pg_database WHERE"*) echo 0 ;;
+      *"FROM pg_roles WHERE rolname"*)
+        for r in $(cat "$SHIM_DIR/existing-roles" 2>/dev/null); do
+          case "$*" in *"rolname = '$r'"*) echo 1; exit 0 ;; esac
+        done
+        echo 0 ;;
+      *"CREATE DATABASE"*) exit 1 ;;
+    esac
+    exit 0 ;;
+esac
+exec "$SHIM_DIR/docker.orig" "$@"
+"""
+
+POSTDATA = (
+    "CREATE POLICY sp_api_status ON public.enrichment_status TO {api} USING (true);\n"
+    "CREATE POLICY sp_ingest_status ON public.enrichment_status TO suckerpot_ingest USING (true);\n"
+)
+
+
+def _restore_roles(sb: Sandbox, postdata: str, env: str = "", existing: str = "") -> tuple[int, str]:
+    (sb.shim / "docker").rename(sb.shim / "docker.orig")
+    (sb.shim / "docker").write_text(DB_WRAPPER)
+    (sb.shim / "docker").chmod(0o755)
+    (sb.shim / "postdata").write_text(postdata)
+    (sb.shim / "existing-roles").write_text(existing)
+    sb.write_env(BASE_ENV + env)
+    dump = sb.root / "x.dump"
+    dump.write_text("dump")
+    proc = sb.run("scripts/restore-db.sh", "--yes", str(dump))
+    return proc.returncode, proc.stdout + proc.stderr
+
+
+def _created(sb: Sandbox) -> list[str]:
+    return [c for c in sb.calls() if "CREATE ROLE" in c]
+
+
+def test_restore_creates_only_the_nodes_missing_roles(sandbox: Sandbox) -> None:
+    rc, out = _restore_roles(sandbox, POSTDATA.format(api="suckerpot_api"), existing="suckerpot_ingest")
+    assert rc == 1 and "could not create the side database" in out
+    assert "creating the missing database role suckerpot_api" in out
+    created = _created(sandbox)
+    assert len(created) == 1 and 'CREATE ROLE "suckerpot_api" NOLOGIN' in created[0]
+
+
+def test_restore_takes_the_role_names_from_env_file(sandbox: Sandbox) -> None:
+    rc, out = _restore_roles(
+        sandbox, POSTDATA.format(api="dash_ro"), env="POSTGRES_API_USER=dash_ro\n"
+    )
+    assert "creating the missing database role dash_ro" in out
+    assert len(_created(sandbox)) == 2
+
+
+def test_restore_refuses_a_missing_role_that_is_not_the_nodes(sandbox: Sandbox) -> None:
+    rc, out = _restore_roles(sandbox, POSTDATA.format(api="intruder"))
+    assert rc == 1
+    assert '"intruder"' in out and "not one of this node's roles" in out
+    assert "POSTGRES_API_USER" in out and "Nothing was changed" in out
+    assert not _created(sandbox)
+
+
+def test_restore_accepts_a_foreign_role_that_already_exists(sandbox: Sandbox) -> None:
+    rc, out = _restore_roles(sandbox, POSTDATA.format(api="legacy"), existing="legacy")
+    assert "not one of this node's roles" not in out
+    assert [c for c in _created(sandbox) if "suckerpot_ingest" in c]
+
+
+def test_restore_refuses_a_reserved_pg_role(sandbox: Sandbox) -> None:
+    rc, out = _restore_roles(sandbox, POSTDATA.format(api="pg_monitor"), existing="pg_monitor")
+    assert rc == 1 and "reserved" in out
+    assert not _created(sandbox)
+
+
+def test_restore_refuses_a_bad_volume_prefix(sandbox: Sandbox) -> None:
+    sandbox.write_env(BASE_ENV.replace("SUCKERPOT_VOLUME_PREFIX=demo", "SUCKERPOT_VOLUME_PREFIX=../x"))
+    proc = sandbox.run("scripts/restore-db.sh", "--yes", "latest")
+    assert proc.returncode == 2
+    assert "SUCKERPOT_VOLUME_PREFIX must match" in proc.stderr
+    assert not sandbox.docker_calls()
+
+
 def test_restore_creates_missing_roles_before_pg_restore_and_never_with_login() -> None:
     text = (ROOT / "scripts" / "restore-db.sh").read_text()
     create_role = text.index('CREATE ROLE \\"$r\\" NOLOGIN')
@@ -281,6 +372,33 @@ def test_update_images_on_an_images_node_changes_nothing_more(sandbox: Sandbox) 
     assert '"switched_to_images": "0"' in (
         sandbox.root / ".suckerpot-state" / "last-update.json"
     ).read_text()
+
+
+def test_update_images_is_refused_with_skip_verify(sandbox: Sandbox) -> None:
+    _source_env(sandbox)
+    rc, out = run_update(sandbox, "--yes", "--images", "--skip-verify")
+    assert rc == 2 and "--skip-verify" in out
+    assert not any("backup-service.sh" in c for c in sandbox.calls())
+
+
+def test_update_images_refuses_a_release_without_signed_manifest(sandbox: Sandbox) -> None:
+    _source_env(sandbox)
+    sandbox.env["SHIM_RELEASE_RC"] = "3"
+    rc, out = run_update(sandbox, "--yes", "--images")
+    assert rc == 1 and "no signed release manifest" in out
+    assert not any("backup-service.sh" in c for c in sandbox.calls())
+    assert _env_values(sandbox.root / ".env")["SUCKERPOT_INSTALL_MODE"] == "source"
+
+
+def test_update_images_refuses_an_older_release(sandbox: Sandbox) -> None:
+    _source_env(sandbox)
+    sandbox.git_set("describe", "v0.8.0-4-gabcdef1")
+    rc, out = run_update(sandbox, "--yes", "--images", "v0.7.0")
+    assert rc == 1 and "older than the release this source install is on" in out
+    assert not any("backup-service.sh" in c for c in sandbox.calls())
+    # The same release (a source build ahead of its tag) is fine.
+    rc, out = run_update(sandbox, "--yes", "--images", "v0.8.0")
+    assert "older than" not in out
 
 
 def test_update_images_is_refused_with_auto(sandbox: Sandbox) -> None:

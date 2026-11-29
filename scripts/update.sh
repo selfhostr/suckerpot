@@ -10,7 +10,8 @@
 # SUCKERPOT_INSTALL_MODE=images, SUCKERPOT_IMAGE_PREFIX (when unset: ghcr.io/selfhostr/suckerpot)
 # and SUCKERPOT_VERSION. The state file remembers the switch: `just rollback` goes back to the
 # source build and puts the three settings back as they were. On a node already in images mode
-# the flag changes nothing.
+# the flag changes nothing. It refuses --skip-verify, a release without a signed manifest and a
+# release older than the one the source checkout is on.
 #
 # --resume finishes an update that was cut off (a dropped SSH session on a slow host): it runs
 # the same update again, to the version it was going to, even when .env already names it (the
@@ -82,6 +83,10 @@ if [ -n "$target" ] && ! [[ $target =~ ^v[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$ ]];
   exit 2
 fi
 
+if [ "$to_images" = 1 ] && [ "$skip_verify" = 1 ]; then
+  echo "update: --images cannot be combined with --skip-verify: the switch to the release images must check their signatures" >&2
+  exit 2
+fi
 if [ "$auto" = 1 ] && { [ "$no_backup" = 1 ] || [ "$skip_verify" = 1 ] || [ "$force" = 1 ] || [ "$to_images" = 1 ]; }; then
   echo "update: --auto cannot be combined with --no-backup, --skip-verify, --force or --images" >&2
   exit 2
@@ -346,6 +351,7 @@ if [ -n "$target" ] && [ "$mode" = images ]; then
         ;;
       3)
         [ "$auto" = 0 ] || die "$target has no signed release manifest; an automatic update refuses it"
+        [ "$switch_images" = 0 ] || die "$target has no signed release manifest; --images switches only to a release that has one. Nothing was changed"
         echo "      warning: $target has no signed release manifest (older than v0.6.0); going on" >&2
         ;;
       *) die "the signed release manifest of $target could not be verified (exit $vr_rc); nothing was changed. Retry with --skip-verify only if you accept the risk" ;;
@@ -353,6 +359,12 @@ if [ -n "$target" ] && [ "$mode" = images ]; then
   fi
 fi
 
+# --images never goes back in time: a source install switches to its own release or a newer one.
+if [ "$switch_images" = 1 ] && [[ $from_version =~ ^v([0-9]+\.[0-9]+\.[0-9]+) ]]; then
+  current_release=${BASH_REMATCH[1]}
+  ver_ge "${target#v}" "$current_release" ||
+    die "--images: $target is older than the release this source install is on ($from_version); switch to v$current_release or newer. Nothing was changed"
+fi
 echo "      current: $from_version"
 [ "$switch_images" = 0 ] || echo "      switching from the source build to the signed release images ($image_prefix)"
 if [ "$pull_branch" = 1 ]; then

@@ -74,7 +74,7 @@ just update --images v0.16.2    # or a given one
 
 The update then runs as an images-mode update to that release: it checks the signed release manifest, takes the dump, checks out the release (or keeps a branch that already holds it), verifies the image signatures and pulls the verified digests. At step 6 it writes three lines to `.env`: `SUCKERPOT_INSTALL_MODE=images`, `SUCKERPOT_IMAGE_PREFIX` (when unset, `ghcr.io/selfhostr/suckerpot`) and `SUCKERPOT_VERSION`. It also switches when the node already runs that release from source. The images built locally before stay on disk until you remove them (`docker image ls 'local/*'`).
 
-The state file records the switch. `just rollback` then goes back to the source build: it puts `SUCKERPOT_INSTALL_MODE=source` and the two other lines back as they were, and rebuilds. On a node already in images mode, `--images` changes nothing. `--auto` refuses it: the automatic updater never changes the install mode. Automatic updates need images mode, so turn them on after the switch.
+The state file records the switch. `just rollback` then goes back to the source build: it puts `SUCKERPOT_INSTALL_MODE=source` and the two other lines back as they were, and rebuilds. On a node already in images mode, `--images` changes nothing. `--auto` refuses it: the automatic updater never changes the install mode. It also refuses `--skip-verify`, a release without a signed manifest (older than v0.6.0), and a release older than the one the source checkout is on (from `git describe`). Automatic updates need images mode, so turn them on after the switch.
 
 On a split node, switch the core first, then export again (`split.sh export` carries the new mode, the image prefix and the version). A core in source mode says so when it exports.
 
