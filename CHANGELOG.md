@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.16.3] - 2026-11-29
+
 ### Added
 
 - `proxmox-firewall.sh --deny-from ADDR` (repeat it, any role): drops everything from that host before the first accept, so it reaches nothing on the VM even when `--admin-from` covers it, for example the hub VM on the core's LAN. It is refused when it covers `--admin-from`, a `--private-from`, a `--link-peer` or an `--allow-ping-from`.
@@ -1262,7 +1264,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Isolation: four networks with an internal backend, one Redis ACL user per sensor limited to `XADD` on its own stream, least-privilege database roles, no outbound route for the API, non-root read-only containers with all capabilities dropped.
 - The first review of the M1 stack found unbounded stream growth, egress, poison-message and default-credential issues; all were fixed and the second pass passed.
 
-[Unreleased]: https://github.com/selfhostr/suckerpot/compare/v0.16.2...HEAD
+[Unreleased]: https://github.com/selfhostr/suckerpot/compare/v0.16.3...HEAD
+[0.16.3]: https://github.com/selfhostr/suckerpot/compare/v0.16.2...v0.16.3
 [0.16.2]: https://github.com/selfhostr/suckerpot/compare/v0.16.1...v0.16.2
 [0.16.1]: https://github.com/selfhostr/suckerpot/compare/v0.16.0...v0.16.1
 [0.16.0]: https://github.com/selfhostr/suckerpot/compare/v0.15.2...v0.16.0
