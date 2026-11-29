@@ -640,27 +640,28 @@ Treat the sensors host as hostile: it faces the internet, and the split is there
 
 An `input` rule alone does not do that. Docker publishes `corelink` with DNAT, so a connection to the link port goes through the `forward` hook, not `input`, and so does a connection to any other published port of the core (the dashboard, if it listens on a LAN address) and any packet the core would route on into your LAN. Filter `forward` too.
 
-The SuckerPot host firewall does it for you on the core: render it with `--core-link --tunnel-if wg0` (step 7). If you write your own rules instead, they must do the same. A minimal nftables table for the core (WireGuard interface `wg0`, link port 6379), loaded by the operating system before Docker:
+The SuckerPot host firewall does it for you on the core: render it with `--core-link --tunnel-if wg0 --sensors-ip 198.51.100.2` (step 7), where `198.51.100.2` is the sensors host's tunnel address. With `--sensors-ip` the tunnel rules match that source only, so other peers on the same `wg0` (an admin laptop, say) keep their access to the core, SSH included, and still cannot open a connection to `corelink`. Without it, every new connection from `wg0` other than the link is dropped, SSH over `wg0` included: then `wg0` must carry the sensors host only, or you lock yourself out if it is your way in. WireGuard drops a packet whose source is outside the sending peer's `AllowedIPs`, so on the core the sensors host's peer must have `AllowedIPs` set to its tunnel address alone (`198.51.100.2/32`). If you write your own rules instead, they must do the same. A minimal nftables table for the core (WireGuard interface `wg0`, the sensors host at `198.51.100.2` on it, link port 6379), loaded by the operating system before Docker:
 
 ```
 table inet sp_tunnel {
   chain input {
     type filter hook input priority -20; policy accept;
     iifname "wg0" ct state established,related accept
-    iifname "wg0" udp dport 51820 accept   # only if the core is the WireGuard listener on wg0
-    iifname "wg0" tcp dport 6379 ct state new accept
-    iifname "wg0" drop
+    iifname "wg0" ip saddr 198.51.100.2 tcp dport 6379 ct state new accept
+    iifname "wg0" ip saddr 198.51.100.2 drop
   }
   chain forward {
     type filter hook forward priority -20; policy accept;
     ct state established,related accept
     # After Docker's DNAT the destination is the corelink container, port 6379.
-    iifname "wg0" oifname "sp-link" tcp dport 6379 ct state new accept
-    iifname "wg0" drop
-    oifname "sp-link" iifname != "wg0" ct state new drop
+    iifname "wg0" ip saddr 198.51.100.2 oifname "sp-link" tcp dport 6379 ct state new accept
+    iifname "wg0" ip saddr 198.51.100.2 drop
+    oifname "sp-link" ct state new drop
   }
 }
 ```
+
+If `wg0` carries the sensors host only, you may drop the `ip saddr` matches: everything else from `wg0` is then dropped too.
 
 Keep the WireGuard port itself (UDP on the LAN interface) limited to the sensors host's address. Check from the sensors host that only the link answers: `nc -zv 192.0.2.1 6379` connects, `nc -zv 192.0.2.1 8443` and `nc -zv 192.0.2.1 22` time out.
 
@@ -729,7 +730,7 @@ The database and the node identity (network key, pseudonym, settings) stay on th
    sudo scripts/host/install-firewall.sh /tmp/suckerpot.nft
    ```
 
-   From `sp-linkup` (the relay's uplink) it allows only new TCP connections to that address and port. On the core, add `--core-link --tunnel-if wg0` (and `--link-port N` if `SENSORS_LINK_PORT` is not 6379) to the options you already use: from `wg0` it accepts only new TCP to the link, in `input` and in `forward`, drops everything else new from the tunnel, and lets nothing but the tunnel open a connection to `corelink` (see [The core's tunnel filter](#the-cores-tunnel-filter)). A node on one host renders none of these options and gets the same ruleset as before.
+   From `sp-linkup` (the relay's uplink) it allows only new TCP connections to that address and port. On the core, add `--core-link --tunnel-if wg0 --sensors-ip <sensors host's tunnel address>` (and `--link-port N` if `SENSORS_LINK_PORT` is not 6379) to the options you already use: from the sensors host it accepts only new TCP to the link, in `input` and in `forward`, drops everything else new from it, and lets nothing else open a connection to `corelink` (see [The core's tunnel filter](#the-cores-tunnel-filter), which also says what happens without `--sensors-ip`). A node on one host renders none of these options and gets the same ruleset as before.
    On Proxmox VE, also write each VM's hypervisor firewall from the node with its part of the link (see the split node part of [Proxmox firewall](#proxmox-firewall)): `--role sensors` with every address of the core in `--link-peer` and every address of the sensors VM in `--vm-addr`, and `--role core` with every address of the sensors VM in `--link-peer` (plus `--deny-from` for a LAN host that must never reach the core, such as the hub VM). The core never opens a connection to the sensors VM, so the sensors host must start the tunnel (`Endpoint` and `PersistentKeepalive` in its WireGuard settings, no `Endpoint` for it on the core).
 8. **Start the sensors**: with release images, `./scripts/verify-images.sh --pull vX.Y.Z` then `just up`; from source, `just up`. On a sensors host `verify-images.sh` checks and pulls only the images that host runs: the twelve sensor images (all of them, so a sensor you turn on later also starts from a verified image) and `hubproxy`, the image of `sensorlink`. On the core it skips the sensor images. The signature check of each image is the same as on one host. It reads the role from `.env` only, and refuses to verify anything when the stack of the host (`docker compose config --images`) names an image of the release outside that list, so `just update` never pulls an image that was not verified.
 9. **Trap packs.** If the export wrote `sp-sensors.env.traps.json` (the core holds a downloaded trap pack bundle), copy it and its `.minisig` with the export, and once `just up` has run on the sensors host, load it there: `./scripts/split.sh traps-import ~/sp-sensors.env.traps.json`. See [Trap packs on the sensors host](#trap-packs-on-the-sensors-host).
@@ -769,7 +770,7 @@ This changes nothing in how packs are trusted. The bundle is the one ingest on t
 
 ### Back to one host
 
-On the sensors host, `just down`. On the core, `./scripts/split.sh role all` and `just up`: the sensors start on the core again, with the same Valkey users. Move the port forwards back.
+On the sensors host, `just down`. On the core, `./scripts/split.sh role all` and `just up`: the sensors start on the core again, with the same Valkey users. `role all` stops and removes the `corelink` relay and its published network, which the stack without the core overlay would otherwise leave running on the tunnel address. Move the port forwards back, and render the core's host firewall again without `--core-link`.
 
 ## Upgrading
 

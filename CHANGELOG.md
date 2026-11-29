@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- Rollback: `just rollback` restores the pre-update dump with the `restore-db.sh` of the version it leaves, copied aside (with `scripts/lib/`) before the older code is checked out. It ran the older checkout's script, which cannot restore a dump whose TimescaleDB version differs from the database's: after an update to v0.16.2 or later moved the extension (its `migrate` updates it), a rollback that had to restore the database failed at step 3, with the older code and images already back and the newer schema still in the database. `just update` now records the extension version in `last-update.json` (`timescaledb_before`), and the rollback prints a warning when it differs from the live one. See [Rollback](docs/updates.md#rollback).
+- Split node: the `corelink` and `sensorlink` health check reads the kernel's socket table instead of connecting to the relay. Each check made the relay open a connection to its target every 30 s: a TLS handshake error on Valkey, and one tunnel connection on the sensors host.
+- Split node: `split.sh role all` stops and removes the `corelink` relay (by its compose labels) and its published network. `just up` without the core overlay left it running, still published on the tunnel address and no longer filtered by the host firewall.
+- Split node: `render-firewall.sh --core-link --tunnel-if IF --sensors-ip IP` matches the sensors host's tunnel address in the tunnel rules, so other peers on the same WireGuard interface (an admin laptop on `wg0`) are no longer locked out of the core, SSH included. Nothing but the sensors host may open a connection to `corelink` either way. Without `--sensors-ip` the rules are those of before, and the renderer says that IF must then carry the sensors host only. See [The core's tunnel filter](docs/deployment.md#the-cores-tunnel-filter).
+- `split.sh role core --bind` (or `--port`) without a value says so instead of exiting silently, and `split.sh export` and `traps-export` take `--force` before or after the file name (`export --force FILE` wrote a file named `--force`).
+
 ## [0.16.3] - 2026-11-29
 
 ### Added

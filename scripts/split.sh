@@ -94,21 +94,61 @@ set_compose_file() {
   env_set_line .env COMPOSE_FILE "$cf"
 }
 
+# remove_service SERVICE: stops and removes the containers of SERVICE in this compose project,
+# found by their labels (never by name). Succeeds only when it removed one. Data volumes stay.
+remove_service() {
+  local project ids
+  project=$(env_get COMPOSE_PROJECT_NAME)
+  [ -n "$project" ] || return 1
+  command -v "${ENGINE_CTR[0]}" > /dev/null 2>&1 || return 1
+  ids=$(ctr ps -aq --filter "label=com.docker.compose.project=$project" \
+    --filter "label=com.docker.compose.service=$1" 2> /dev/null || true)
+  [ -n "$ids" ] || return 1
+  # shellcheck disable=SC2086 # one argument per container id
+  ctr rm -f $ids > /dev/null 2>&1
+}
+
 # Compose leaves the containers of a service whose profile is no longer active running: remove the
 # sensor containers of this project by their labels (their data volumes stay).
 stop_local_sensors() {
-  local project ids s n=0
-  project=$(env_get COMPOSE_PROJECT_NAME)
-  [ -n "$project" ] || return 0
-  command -v "${ENGINE_CTR[0]}" > /dev/null 2>&1 || return 0
+  local s n=0
   for s in "${SENSORS[@]}"; do
-    ids=$(ctr ps -aq --filter "label=com.docker.compose.project=$project" \
-      --filter "label=com.docker.compose.service=sensor-$s" 2> /dev/null || true)
-    [ -n "$ids" ] || continue
-    # shellcheck disable=SC2086 # one argument per container id
-    ctr rm -f $ids > /dev/null 2>&1 && n=$((n + 1))
+    if remove_service "sensor-$s"; then n=$((n + 1)); fi
   done
   [ "$n" = 0 ] || echo "Stopped and removed $n sensor service(s) on this host (their data volumes are kept)."
+}
+
+# Back to one host: corelink exists only in docker-compose.core.yml, so `just up` without that
+# overlay would leave it running, still published on the tunnel address and no longer filtered by
+# the host firewall. Remove it by its labels, and its published network (nothing else uses it).
+stop_core_link() {
+  local project nets
+  remove_service corelink || return 0
+  echo "Stopped and removed the corelink relay (the link to the sensors host is closed)."
+  project=$(env_get COMPOSE_PROJECT_NAME)
+  nets=$(ctr network ls -q --filter "label=com.docker.compose.project=$project" \
+    --filter "label=com.docker.compose.network=sensors-link" 2> /dev/null || true)
+  # shellcheck disable=SC2086 # one argument per network id
+  [ -z "$nets" ] || ctr network rm $nets > /dev/null 2>&1 || true
+}
+
+# need_value OPTION [VALUE]: an option that takes a value must have one.
+need_value() { { [ "$#" -ge 2 ] && [ -n "$2" ] && [[ $2 != -* ]]; } || die "$1 needs a value"; }
+
+# parse_file_force CMD ARGS...: "FILE [--force]" in either order, into the caller's file and force.
+parse_file_force() {
+  local cmd=$1
+  shift
+  file="" force=0
+  while [ "$#" -gt 0 ]; do
+    case $1 in
+      --force) force=1 ;;
+      -*) die "unknown argument: $1 (usage: split.sh $cmd FILE [--force])" ;;
+      *) [ -z "$file" ] || die "usage: split.sh $cmd FILE [--force]"; file=$1 ;;
+    esac
+    shift
+  done
+  [ -n "$file" ] || die "usage: split.sh $cmd FILE [--force]"
 }
 
 cmd_role() {
@@ -117,8 +157,8 @@ cmd_role() {
   shift
   while [ "$#" -gt 0 ]; do
     case $1 in
-      --bind) bind=${2:-}; shift 2 ;;
-      --port) port=${2:-}; shift 2 ;;
+      --bind) need_value "$@"; bind=$2; shift 2 ;;
+      --port) need_value "$@"; port=$2; shift 2 ;;
       *) die "unknown argument: $1" ;;
     esac
   done
@@ -147,6 +187,7 @@ cmd_role() {
       [ "$(node_role)" != sensors ] || die "this is a sensors host: it has no database to run alone. Install a full node instead (./scripts/install.sh in a new folder)."
       env_set_line .env SUCKERPOT_ROLE all
       set_compose_file all
+      stop_core_link
       echo "This host runs the whole node again (SUCKERPOT_ROLE=all). Next: just up."
       echo "Stop the sensors on the sensors host first (just down there), so one sensor never runs twice."
       ;;
@@ -239,9 +280,8 @@ cmd_link_init() {
 }
 
 cmd_export() {
-  local file=${1:-} force=0 caller_umask names name value n=0 s tmp
-  [ -n "$file" ] || die "usage: split.sh export FILE [--force]"
-  [ "${2:-}" != --force ] || force=1
+  local file force caller_umask names name value n=0 s tmp
+  parse_file_force export "$@"
   need_env
   [ "$(node_role)" = core ] || die "export runs on the core (SUCKERPOT_ROLE=core)"
   for name in SENSORS_LINK_BIND SENSORS_LINK_CA SENSORS_LINK_TLS_CERT; do
@@ -337,9 +377,8 @@ traps_copy() {
 }
 
 cmd_traps_export() {
-  local file=${1:-} force=0 rc=0
-  [ -n "$file" ] || die "usage: split.sh traps-export FILE [--force]"
-  [ "${2:-}" != --force ] || force=1
+  local file force rc=0
+  parse_file_force traps-export "$@"
   need_env
   [ "$(node_role)" = core ] || die "traps-export runs on the core (SUCKERPOT_ROLE=core); on one host the web sensor reads the bundle itself"
   traps_copy "$file" "$force" || rc=$?

@@ -4,7 +4,8 @@
 #
 #   render-firewall.sh --participant --admin-ssh-port N [--out FILE]
 #   render-firewall.sh --full --admin-ssh-port N [--dashboard-port N] [--vpn-endpoint IP:PORT]
-#                      [--core-link --tunnel-if IF [--link-port N] | --sensors-link IP:PORT]
+#                      [--core-link --tunnel-if IF [--sensors-ip IP] [--link-port N]
+#                       | --sensors-link IP:PORT]
 #                      [--out FILE]
 #
 # Common options:
@@ -17,13 +18,21 @@
 #   --vpn-endpoint IP:PORT
 #                      participant with a VPN, or full mode with the egress profile: the one
 #                      WireGuard endpoint sp-vpn may reach. Without it, sp-vpn may open nothing.
-#   --core-link --tunnel-if IF [--link-port N]
+#   --core-link --tunnel-if IF [--sensors-ip IP] [--link-port N]
 #                      the core of a split node (M39). IF is the WireGuard interface to the sensors
 #                      host (wg0), N is SENSORS_LINK_PORT (default 6379). From IF only new TCP to
 #                      the link is accepted, to the host (input) and through it (forward, where
 #                      Docker's DNAT of the published port lands); everything else new from IF is
 #                      dropped, nothing but IF may open a connection to the relay (sp-link), and
 #                      the relay networks never reach the host.
+#                      Without --sensors-ip that applies to EVERY peer on IF: SSH to the core
+#                      over IF is dropped too, so IF must be dedicated to the sensors host. When
+#                      IF also carries other peers (an admin laptop on the same wg0), give
+#                      --sensors-ip, the sensors host's tunnel address: the rules then match
+#                      that source only (other peers are left alone, but still cannot open a
+#                      connection to the relay). WireGuard drops a packet whose source is outside
+#                      the sending peer's AllowedIPs, so on the core the sensors host's peer must
+#                      have AllowedIPs = its tunnel address only (/32).
 #   --sensors-link IP:PORT
 #                      the sensors host of a split node (M39): sp-linkup may open TCP to the core's
 #                      tunnel address and link port only (SENSORS_LINK_HOST, SENSORS_LINK_PORT).
@@ -88,6 +97,7 @@ vpn_endpoint=""
 sensors_link=""
 core_link=0
 tunnel_if=""
+sensors_ip=""
 link_port_opt=""
 out=""
 resolv_conf=/etc/resolv.conf
@@ -107,7 +117,7 @@ while [ "$#" -gt 0 ]; do
       mode=${1#--}
       shift
       ;;
-    --admin-ssh-port | --dashboard-port | --vpn-endpoint | --sensors-link | --tunnel-if | --link-port | --out | --dns | --resolv-conf | --systemd-resolv-conf | --allow-bridge | --engine)
+    --admin-ssh-port | --dashboard-port | --vpn-endpoint | --sensors-link | --tunnel-if | --sensors-ip | --link-port | --out | --dns | --resolv-conf | --systemd-resolv-conf | --allow-bridge | --engine)
       need_value "$@"
       case $1 in
         --allow-bridge) allow_bridges+=("$2") ;;
@@ -117,6 +127,7 @@ while [ "$#" -gt 0 ]; do
         --vpn-endpoint) vpn_endpoint=$2 ;;
         --sensors-link) sensors_link=$2 ;;
         --tunnel-if) tunnel_if=$2 ;;
+        --sensors-ip) sensors_ip=$2 ;;
         --link-port) link_port_opt=$2 ;;
         --out) out=$2 ;;
         --dns) dns+=("$2") ;;
@@ -172,8 +183,14 @@ if [ "$core_link" = 1 ]; then
     valid_port "$link_port_opt" || die "--link-port must be a port number"
     link_port=$link_port_opt
   fi
+  if [ -n "$sensors_ip" ]; then
+    valid_ipv4 "$sensors_ip" || die "--sensors-ip: '$sensors_ip' is not an IPv4 address"
+    case $sensors_ip in 0.* | 127.* | 22[4-9].* | 23[0-9].* | 2[4-5][0-9].*) die "--sensors-ip: '$sensors_ip' is not a usable address" ;; esac
+  else
+    note "--core-link without --sensors-ip: every new connection from $tunnel_if except the link is dropped, SSH to this host over $tunnel_if included. Give --sensors-ip IP if $tunnel_if also carries other peers."
+  fi
 else
-  [ -z "$tunnel_if$link_port_opt" ] || die "--tunnel-if and --link-port go with --core-link"
+  [ -z "$tunnel_if$link_port_opt$sensors_ip" ] || die "--tunnel-if, --sensors-ip and --link-port go with --core-link"
 fi
 if [ -n "$sensors_link" ]; then
   role_rules=sensors
@@ -314,10 +331,13 @@ fi
 rendered=$(
   awk -v admin="$admin_port" -v dash="$dashboard_port" -v vip="$vpn_ip" -v vport="$vpn_port" \
     -v dnsset="$hubgate_dns" -v vpn="$vpn_endpoint" -v engine="$engine" \
-    -v lip="$link_ip" -v lport="$link_port" -v rolerules="$role_rules" -v tif="$tunnel_if" '
+    -v lip="$link_ip" -v lport="$link_port" -v rolerules="$role_rules" -v tif="$tunnel_if" \
+    -v sip="$sensors_ip" '
     /^#core:/ {
       if (rolerules != "core") next
       sub(/^#core: ?/, "")
+      # --sensors-ip: the tunnel rules match the sensors host only, not every peer on the interface.
+      if (sip != "") gsub(/iifname \$TUNNEL_IF /, "iifname $TUNNEL_IF ip saddr $SENSORS_IP ")
     }
     /^#sensors:/ {
       if (rolerules != "sensors") next
@@ -335,6 +355,7 @@ rendered=$(
     /^define LINK_IP = /           { print "define LINK_IP = " lip; next }
     /^define LINK_PORT = /         { print "define LINK_PORT = " lport; next }
     /^define TUNNEL_IF = /         { print "define TUNNEL_IF = \"" tif "\""; next }
+    /^define SENSORS_IP = /        { if (sip != "") print "define SENSORS_IP = " sip; next }
     /^ *# @VPN_ACCEPT@$/ {
       if (vpn != "") {
         sub(/# @VPN_ACCEPT@/, "iifname \"sp-vpn\" ct state new ip daddr " vip " udp dport " vport " counter accept")

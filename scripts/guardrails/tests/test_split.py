@@ -310,6 +310,64 @@ def test_role_core_writes_the_role_and_the_overlay(sandbox: Sandbox) -> None:
     assert env["SUCKERPOT_ROLE"] == "all"
 
 
+def test_role_all_removes_the_corelink_relay(sandbox: Sandbox) -> None:
+    """corelink is only in the core overlay: `just up` without it would leave it running, still
+    published on the tunnel address. role all removes it by its compose labels."""
+    sandbox.write_env(
+        _core_env()
+        + "SUCKERPOT_ROLE=core\nSENSORS_LINK_BIND=192.0.2.1\n"
+        + "COMPOSE_FILE=docker-compose.yml:docker-compose.core.yml\n"
+    )
+    sandbox.env["SHIM_SERVICE_CONTAINERS"] = "corelink=c0ffee redis=beef01"
+    sandbox.env["SHIM_NETWORKS"] = "net0001"
+    proc = sandbox.run("scripts/split.sh", "role", "all")
+    assert proc.returncode == 0, proc.stderr
+    calls = sandbox.docker_calls()
+    assert (
+        "docker ps -aq --filter label=com.docker.compose.project=demo"
+        " --filter label=com.docker.compose.service=corelink"
+    ) in calls
+    assert "docker rm -f c0ffee" in calls
+    assert not any("beef01" in c for c in calls)  # only corelink, never by name
+    assert (
+        "docker network ls -q --filter label=com.docker.compose.project=demo"
+        " --filter label=com.docker.compose.network=sensors-link"
+    ) in calls
+    assert "docker network rm net0001" in calls
+    assert "corelink" in proc.stdout
+    assert _env(sandbox.root / ".env")["COMPOSE_FILE"] == "docker-compose.yml"
+
+
+def test_role_all_without_a_corelink_removes_nothing(sandbox: Sandbox) -> None:
+    sandbox.write_env(_core_env() + "SUCKERPOT_ROLE=core\n")
+    proc = sandbox.run("scripts/split.sh", "role", "all")
+    assert proc.returncode == 0, proc.stderr
+    assert not any(c.startswith(("docker rm", "docker network")) for c in sandbox.docker_calls())
+    assert "corelink" not in proc.stdout
+
+
+def test_role_core_removes_the_local_sensors(sandbox: Sandbox) -> None:
+    sandbox.write_env(_core_env())
+    sandbox.env["SHIM_SERVICE_CONTAINERS"] = "sensor-ssh=aa01 sensor-web=bb02 corelink=cc03"
+    proc = sandbox.run("scripts/split.sh", "role", "core", "--bind", "192.0.2.1")
+    assert proc.returncode == 0, proc.stderr
+    calls = sandbox.docker_calls()
+    assert "docker rm -f aa01" in calls and "docker rm -f bb02" in calls
+    assert "docker rm -f cc03" not in calls
+    assert "removed 2 sensor service(s)" in proc.stdout
+
+
+@pytest.mark.parametrize(
+    "args", [["--bind"], ["--port"], ["--bind", "192.0.2.1", "--port"], ["--bind", "--port", "1"]]
+)
+def test_role_core_says_which_option_lacks_a_value(sandbox: Sandbox, args: list[str]) -> None:
+    sandbox.write_env(_core_env())
+    proc = sandbox.run("scripts/split.sh", "role", "core", *args)
+    assert proc.returncode == 1
+    assert "needs a value" in proc.stderr
+    assert "SUCKERPOT_ROLE" not in (sandbox.root / ".env").read_text()
+
+
 @pytest.mark.parametrize("bind", ["0.0.0.0", "127.0.0.1", "", "core.example.org"])  # noqa: S104
 def test_role_core_refuses_a_bad_bind(sandbox: Sandbox, bind: str) -> None:
     sandbox.write_env(_core_env())
@@ -351,6 +409,20 @@ def test_export_carries_only_what_a_sensors_host_needs(sandbox: Sandbox) -> None
     # Nothing secret on the terminal.
     for value in [*SECRETS.values(), "sensor-ssh-password-0123456789", "Q0EtQ0VSVElGSUNBVEU="]:
         assert value not in proc.stdout + proc.stderr
+
+
+def test_export_takes_force_before_or_after_the_file(sandbox: Sandbox) -> None:
+    out, proc = _exported(sandbox)
+    assert proc.returncode == 0, proc.stderr
+    proc = sandbox.run("scripts/split.sh", "export", str(out))
+    assert proc.returncode != 0 and "exists" in proc.stderr
+    proc = sandbox.run("scripts/split.sh", "export", "--force", str(out))
+    assert proc.returncode == 0, proc.stderr
+    assert not (sandbox.root / "--force").exists()
+    proc = sandbox.run("scripts/split.sh", "export", "--forse", str(out))
+    assert proc.returncode != 0 and "unknown argument" in proc.stderr
+    proc = sandbox.run("scripts/split.sh", "export", str(out), "other")
+    assert proc.returncode != 0 and "usage" in proc.stderr
 
 
 def test_export_needs_the_core_role_and_the_certificate(sandbox: Sandbox) -> None:
@@ -508,7 +580,8 @@ def test_core_link_rules_cover_forward_and_input(resolv: Path) -> None:
     drop = "iifname $TUNNEL_IF ct state new counter drop"
     assert forward.index(accept) == forward.index(drop) - 1
     # Only the tunnel may open a connection to the relay, and the relay opens none.
-    assert 'oifname "sp-link" iifname != $TUNNEL_IF ct state new counter drop' in forward
+    assert 'oifname "sp-link" ct state new counter drop' in forward
+    assert forward.index('oifname "sp-link" ct state new counter drop') > forward.index(accept)
     assert 'iifname "sp-link" counter drop' in forward
     # The only forward accept for the tunnel is the relay's port.
     assert [r for r in forward if "$TUNNEL_IF" in r and r.endswith("accept")] == [accept]
@@ -518,6 +591,36 @@ def test_core_link_rules_cover_forward_and_input(resolv: Path) -> None:
     assert 'iifname { "sp-link", "sp-linkbk" } counter drop' in inp
     # No sensors-host rule on the core.
     assert "sp-linkup" not in result.stdout
+    # Without --sensors-ip the whole interface is the sensors host: say so.
+    assert "define SENSORS_IP" not in result.stdout
+    assert not [r for r in forward + inp if "SENSORS_IP" in r]
+    assert "--sensors-ip" in result.stderr
+
+
+def test_core_link_with_sensors_ip_matches_the_sensors_host_only(resolv: Path) -> None:
+    """An admin peer on the same wg0 keeps its SSH: the drops match the sensors host's address,
+    and the relay is still closed to every other source."""
+    result = _core(resolv, "--sensors-ip", "198.51.100.2")
+    assert result.returncode == 0, result.stderr
+    assert "define SENSORS_IP = 198.51.100.2" in result.stdout
+    assert "--sensors-ip" not in result.stderr
+    src = "iifname $TUNNEL_IF ip saddr $SENSORS_IP"
+    forward = _chain(result.stdout, "forward")
+    accept = f'{src} oifname "sp-link" ct state new tcp dport 6379 counter accept'
+    drop = f"{src} ct state new counter drop"
+    assert forward.index(accept) == forward.index(drop) - 1
+    relay_drop = 'oifname "sp-link" ct state new counter drop'
+    assert forward.index(relay_drop) == forward.index(drop) + 1
+    assert 'iifname "sp-link" counter drop' in forward
+    inp = _chain(result.stdout, "input")
+    accept_in = f"{src} ct state new tcp dport $LINK_PORT counter accept"
+    assert inp.index(accept_in) == inp.index(drop) - 1
+    # Every rule that names the tunnel names the sensors host too.
+    rules = [r for r in result.stdout.splitlines() if not r.lstrip().startswith("#")]
+    tunnel = [r for r in rules if "iifname $TUNNEL_IF" in r]
+    assert len(tunnel) == 4
+    assert all(src in r for r in tunnel)
+    assert "ip saddr $SENSORS_IP ip saddr" not in result.stdout
 
 
 def test_core_link_port_follows_sensors_link_port(resolv: Path) -> None:
@@ -537,6 +640,12 @@ def test_core_link_port_follows_sensors_link_port(resolv: Path) -> None:
         ["--core-link", "--tunnel-if", "wg0;drop"],
         ["--core-link", "--tunnel-if", "wg0", "--link-port", "0"],
         ["--tunnel-if", "wg0"],
+        ["--sensors-ip", "198.51.100.2"],
+        ["--core-link", "--tunnel-if", "wg0", "--sensors-ip"],
+        ["--core-link", "--tunnel-if", "wg0", "--sensors-ip", "198.51.100"],
+        ["--core-link", "--tunnel-if", "wg0", "--sensors-ip", "127.0.0.1"],
+        ["--core-link", "--tunnel-if", "wg0", "--sensors-ip", "0.0.0.0"],  # noqa: S104
+        ["--core-link", "--tunnel-if", "wg0", "--sensors-ip", "198.51.100.2/24"],
     ],
 )
 def test_core_link_refuses_bad_values(resolv: Path, args: list[str]) -> None:

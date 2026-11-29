@@ -386,6 +386,7 @@
  "rollback": {
   "calls": [
    "docker compose exec -T db sh -c PGPASSWORD=\"$POSTGRES_PASSWORD\" exec psql -q -At -h 127.0.0.1 -U \"$POSTGRES_USER\" -d \"$POSTGRES_DB\" -c \"SELECT version_num FROM alembic_version\"",
+   "docker compose exec -T db sh -c PGPASSWORD=\"$POSTGRES_PASSWORD\" exec psql -X -q -At -h 127.0.0.1 -U \"$POSTGRES_USER\" -d \"$POSTGRES_DB\" -c \"SELECT extversion FROM pg_extension WHERE extname = 'timescaledb'\"",
    "docker volume inspect demo_backups",
    "docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges:true --user 70:70 -v demo_backups:/b:ro --entrypoint test timescale/timescaledb:2.31.0-pg17@sha256:b56a3f51991df1f79d0c1a0841cad5c5fa8058fdd6a3ee6886394a6d4c174538 -s /b/suckerpot-preupdate-20261101T020000Z.dump",
    "docker run --rm --network host --user 65532:65532 --read-only --cap-drop ALL --security-opt no-new-privileges:true --tmpfs /tmp:rw,noexec,nosuid,size=32m,uid=65532,gid=65532 -e HOME=/tmp -e TUF_ROOT=/tmp/tuf -e DOCKER_CONFIG=/home/nonroot/.docker ghcr.io/sigstore/cosign/cosign:v3.1.4@sha256:0f06154836d2de34f887a5c273506d52ca43edaa1d9e53e6510fa78a48f69c2d verify --certificate-identity-regexp (?i)^https://github\\.com/selfhostr/suckerpot/\\.github/workflows/release\\.yml@refs/tags/v0\\.8\\.0$ --certificate-oidc-issuer https://token.actions.githubusercontent.com ghcr.io/selfhostr/suckerpot-redis:v0.8.0",
@@ -461,6 +462,7 @@
    "docker compose ps backup --format {{.Health}}",
    "docker compose ps --format {{.Service}} {{.State}} {{.Health}}",
    "docker compose exec -T db sh -c PGPASSWORD=\"$POSTGRES_PASSWORD\" exec psql -q -At -h 127.0.0.1 -U \"$POSTGRES_USER\" -d \"$POSTGRES_DB\" -c \"SELECT version_num FROM alembic_version\"",
+   "docker compose exec -T db sh -c PGPASSWORD=\"$POSTGRES_PASSWORD\" exec psql -X -q -At -h 127.0.0.1 -U \"$POSTGRES_USER\" -d \"$POSTGRES_DB\" -c \"SELECT extversion FROM pg_extension WHERE extname = 'timescaledb'\"",
    "docker compose exec -T backup /bin/sh /backup-service.sh now preupdate",
    "docker compose exec -T backup sh -c ls -1t /backups/suckerpot-preupdate-*.dump 2>/dev/null | head -n 1",
    "docker compose ps -a --format {{.Service}}={{.Image}}",
@@ -577,6 +579,7 @@
    "docker compose ps backup --format {{.Health}}",
    "docker compose ps --format {{.Service}} {{.State}} {{.Health}}",
    "docker compose exec -T db sh -c PGPASSWORD=\"$POSTGRES_PASSWORD\" exec psql -q -At -h 127.0.0.1 -U \"$POSTGRES_USER\" -d \"$POSTGRES_DB\" -c \"SELECT version_num FROM alembic_version\"",
+   "docker compose exec -T db sh -c PGPASSWORD=\"$POSTGRES_PASSWORD\" exec psql -X -q -At -h 127.0.0.1 -U \"$POSTGRES_USER\" -d \"$POSTGRES_DB\" -c \"SELECT extversion FROM pg_extension WHERE extname = 'timescaledb'\"",
    "docker compose exec -T backup /bin/sh /backup-service.sh now preupdate",
    "docker compose exec -T backup sh -c ls -1t /backups/suckerpot-preupdate-*.dump 2>/dev/null | head -n 1",
    "docker compose ps -a --format {{.Service}}={{.Image}}",
@@ -636,6 +639,7 @@
    "docker compose ps backup --format {{.Health}}",
    "docker compose ps --format {{.Service}} {{.State}} {{.Health}}",
    "docker compose exec -T db sh -c PGPASSWORD=\"$POSTGRES_PASSWORD\" exec psql -q -At -h 127.0.0.1 -U \"$POSTGRES_USER\" -d \"$POSTGRES_DB\" -c \"SELECT version_num FROM alembic_version\"",
+   "docker compose exec -T db sh -c PGPASSWORD=\"$POSTGRES_PASSWORD\" exec psql -X -q -At -h 127.0.0.1 -U \"$POSTGRES_USER\" -d \"$POSTGRES_DB\" -c \"SELECT extversion FROM pg_extension WHERE extname = 'timescaledb'\"",
    "docker compose exec -T backup /bin/sh /backup-service.sh now preupdate",
    "docker compose exec -T backup sh -c ls -1t /backups/suckerpot-preupdate-*.dump 2>/dev/null | head -n 1",
    "docker compose ps -a --format {{.Service}}={{.Image}}",

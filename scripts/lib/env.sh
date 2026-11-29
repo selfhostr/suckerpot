@@ -524,6 +524,19 @@ need_project() {
   fi
 }
 
+# db_timescaledb_version: the TimescaleDB extension version of the live database (x.y.z), or
+# nothing when the database cannot be read. update.sh records it before an update, rollback.sh
+# compares it with the dump's.
+db_timescaledb_version() {
+  local v
+  # shellcheck disable=SC2016 # expanded by the shell inside the container
+  v=$(dc exec -T db sh -c \
+    'PGPASSWORD="$POSTGRES_PASSWORD" exec psql -X -q -At -h 127.0.0.1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "SELECT extversion FROM pg_extension WHERE extname = '"'"'timescaledb'"'"'"' \
+    2> /dev/null | tr -d '\r' | head -n 1 || true)
+  [[ $v =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || v=""
+  printf %s "$v"
+}
+
 # Reads a string field written by update.sh from the state file (one field per line).
 state_get() {
   sed -n "s/^  \"$2\": \"\\(.*\\)\",\\{0,1\\}\$/\\1/p" "$1" | head -n 1

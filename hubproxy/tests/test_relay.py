@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 import pytest
 
@@ -93,6 +94,44 @@ async def test_probe_and_health() -> None:
         assert await asyncio.to_thread(health, listen) is True
         await relay.stop()
     assert await probe(settings(port), wait_s=2) is False
+
+
+async def test_health_never_opens_a_connection_to_the_target() -> None:
+    """The healthcheck runs every 30 s: it must not make the relay connect upstream."""
+    upstream = 0
+
+    async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        nonlocal upstream
+        upstream += 1
+        writer.close()
+
+    server = await asyncio.start_server(handle, "127.0.0.1", 0)
+    target = int(server.sockets[0].getsockname()[1])
+    relay = Relay(settings(target))
+    listen = await relay.start("127.0.0.1")
+    try:
+        for _ in range(3):
+            assert await asyncio.to_thread(health, listen) is True
+        await asyncio.sleep(0.1)
+        assert upstream == 0
+        assert relay.counters == {"accepted": 0, "refused_cap": 0, "upstream_failed": 0}
+    finally:
+        await relay.stop()
+        server.close()
+        await server.wait_closed()
+    assert await asyncio.to_thread(health, listen) is False
+
+
+def test_health_reads_listening_sockets_only(tmp_path: Path) -> None:
+    table = tmp_path / "tcp"
+    table.write_text(
+        "  sl  local_address rem_address   st tx_queue rx_queue\n"
+        "   0: 00000000:18EB 00000000:0000 0A 00000000:00000000\n"  # 0.0.0.0:6379 LISTEN
+        "   1: 0100007F:1F90 0100007F:9C40 01 00000000:00000000\n"  # 127.0.0.1:8080 ESTABLISHED
+    )
+    assert health(6379, (str(table),)) is True
+    assert health(8080, (str(table),)) is False
+    assert health(6379, (str(tmp_path / "missing"),)) is False
 
 
 @pytest.mark.parametrize("value", ["192.0.2.1", "redis", "corelink-1"])

@@ -68,6 +68,12 @@ case "$*" in
     exit 1 ;;
   "volume ls "*) for v in $SHIM_EXISTING_VOLUMES; do echo "$v"; done ;;
   "ps -a "*) [ -z "${SHIM_PROJECT_CONTAINERS:-}" ] || echo "${SHIM_PROJECT_CONTAINERS}" ;;
+  # SHIM_SERVICE_CONTAINERS: "service=id ..." answered to a lookup by compose service label.
+  "ps -aq "*)
+    for c in ${SHIM_SERVICE_CONTAINERS:-}; do
+      case "$*" in *"com.docker.compose.service=${c%%=*}"|*"com.docker.compose.service=${c%%=*} "*) echo "${c#*=}" ;; esac
+    done ;;
+  "network ls -q "*) [ -z "${SHIM_NETWORKS:-}" ] || echo "$SHIM_NETWORKS" ;;
   "volume create "*) echo "${3:-}" ;;
   "pull "* | "build "*) ;;
   "run "*api.hashpw*)
@@ -95,6 +101,7 @@ case "$*" in
   # The ports check pipes its SQL into psql: read it all, as psql does, so the writer never gets
   # SIGPIPE (that made the participant golden depend on timing).
   "compose exec -T -e PGOPTIONS="*) cat > /dev/null ;;
+  "compose exec -T db sh -c"*extversion*) [ -z "${SHIM_TSDB:-}" ] || echo "$SHIM_TSDB" ;;
   "compose exec -T db sh -c"*) [ -z "${SHIM_ALEMBIC:-}" ] || echo "$SHIM_ALEMBIC" ;;
   "compose exec -T backup /bin/sh /backup-service.sh now preupdate") exit "${SHIM_BACKUP_RC:-0}" ;;
   "compose exec -T backup sh -c"*) echo "/backups/suckerpot-preupdate-20261101T020000Z.dump" ;;

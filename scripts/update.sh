@@ -410,7 +410,12 @@ for ((i = 0; i <= pre_wait / 5; i++)); do
 done
 health_before=$(printf '%s\n' "$health_before" | awk '$2 == "running" && $3 == "starting" { $3 = "healthy" } { print }')
 alembic_before=""
-[ "$role" = sensors ] || alembic_before=$(db_alembic_revision)
+tsdb_before=""
+if [ "$role" != sensors ]; then
+  alembic_before=$(db_alembic_revision)
+  # The migrate step of v0.16.2+ updates the TimescaleDB extension; the dump below keeps this one.
+  tsdb_before=$(db_timescaledb_version)
+fi
 
 # ---------------------------------------------------------------- 2. backup
 step 2 "Backing up the database"
@@ -458,6 +463,7 @@ cat > "$tmp" << EOF
   "layout": "$([ "$bundle" = 1 ] && echo bundle || echo git)",
   "dump": "$(clean "$dump")",
   "alembic_before": "$(clean "$alembic_before")",
+  "timescaledb_before": "$(clean "$tsdb_before")",
   "target": "$(clean "$target")",
   "at": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
   "completed": false,
