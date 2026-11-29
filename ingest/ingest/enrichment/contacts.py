@@ -31,6 +31,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from suckerpot_db.blocklist_values import normalize_value
 from suckerpot_db.sample_kinds import is_plain_web_hash
 
+from ingest.enrichment.source_quota import capped_sources
 from ingest.enrichment.textutil import clean, parse_when
 from ingest.indicators import IndicatorSettings, normalize_host
 
@@ -229,6 +230,7 @@ async def candidates(
     """
     if not sources:
         return []
+    # The per-address share: see source_quota (read once per cycle, never per row).
     stmt = text(
         f"""
         SELECT i.id, i.value,
@@ -242,23 +244,15 @@ async def candidates(
                    count(DISTINCT s.src_ip) AS ips, min(s.src_ip) AS one
             FROM indicator_sessions s WHERE s.indicator_id = i.id
         ) l
-        CROSS JOIN LATERAL (
-            SELECT CASE WHEN l.ips = 1 THEN (
-                SELECT count(DISTINCT k.indicator_id)
-                FROM indicator_sessions s2
-                JOIN indicator_contact_checks k ON k.indicator_id = s2.indicator_id
-                WHERE s2.src_ip = l.one AND k.checked_at > date_trunc('day', now())
-            ) ELSE 0 END AS used
-        ) u
         LEFT JOIN indicator_contact_checks c ON c.indicator_id = i.id
         WHERE i.type = 'hash' AND NOT i.demo AND i.last_seen > now() - interval '7 days'
           AND (i.trusted OR l.nets >= :min_nets)
           AND NOT {is_plain_web_hash("i.value")}
-          AND u.used < :per_ip
+          AND NOT (l.ips = 1 AND l.one = ANY (CAST(:capped AS inet[])))
           AND EXISTS (SELECT 1 FROM indicator_intel n
                       WHERE n.indicator_id = i.id AND n.known
                         AND NOT ('not-checked' = ANY (n.tags)))
-        GROUP BY i.id, l.nets, l.ips, u.used
+        GROUP BY i.id, l.nets, l.ips
         HAVING count(*) FILTER (
                    WHERE c.source = ANY(:srcs)
                      AND c.checked_at > now() - make_interval(hours => :hours)) < :n
@@ -267,6 +261,9 @@ async def candidates(
         """  # noqa: S608  (constant fragments only)
     )
     async with factory() as session:
+        capped = await capped_sources(
+            session, "indicator_contact_checks", CONTACTS_PER_SOURCE_PER_DAY
+        )
         rows = (
             await session.execute(
                 stmt,
@@ -276,7 +273,7 @@ async def candidates(
                     "n": len(sources),
                     "k": limit,
                     "min_nets": MIN_NETWORKS,
-                    "per_ip": CONTACTS_PER_SOURCE_PER_DAY,
+                    "capped": capped,
                 },
             )
         ).all()

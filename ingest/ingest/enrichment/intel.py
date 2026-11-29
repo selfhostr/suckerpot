@@ -34,6 +34,7 @@ from ingest.enrichment import contacts as contacts_mod
 from ingest.enrichment.config import EnrichmentSettings
 from ingest.enrichment.geo import GeoResolver
 from ingest.enrichment.reputation import RATE_LIMIT_PAUSE_S, ProviderError, reserve_quota
+from ingest.enrichment.source_quota import capped_sources, spent_sql
 from ingest.enrichment.textutil import clean as clean  # re-exported for the tests
 from ingest.enrichment.textutil import parse_when as parse_when
 from ingest.indicators import IndicatorSettings, normalize_host, normalize_url
@@ -567,42 +568,46 @@ class IntelWorker:
         else:
             where_type = ""
             sources = ("urlhaus", "threatfox")
-            having = f"count(*) FILTER (WHERE n.source IN ('urlhaus', 'threatfox') AND {fresh}) < 2"
+            # A SHA-1 has one abuse.ch source (ThreatFox), everything else two (sources_for).
+            having = (
+                f"count(*) FILTER (WHERE n.source IN ('urlhaus', 'threatfox') AND {fresh}) < "
+                "CASE WHEN i.type = 'hash' AND length(i.value) = 40 THEN 1 ELSE 2 END"
+            )
+        # The per-address share: see source_quota (one pass per cycle, never per row).
         stmt = text(
             f"""
-            SELECT i.id, i.type, i.value, l.ips, host(l.one) AS one, u.used,
-                   COALESCE(array_agg(n.source) FILTER (WHERE {fresh}), '{{}}') AS fresh
-            FROM indicators i
-            CROSS JOIN LATERAL (
-                SELECT count(DISTINCT s.src_ip) AS ips, min(s.src_ip) AS one
-                FROM indicator_sessions s WHERE s.indicator_id = i.id
-            ) l
-            CROSS JOIN LATERAL (
-                SELECT CASE WHEN l.ips = 1 THEN (
-                    SELECT count(DISTINCT x.indicator_id)
-                    FROM indicator_sessions s2
-                    JOIN indicator_intel x ON x.indicator_id = s2.indicator_id
-                    WHERE s2.src_ip = l.one AND x.checked_at > date_trunc('day', now())
-                      AND NOT ('not-checked' = ANY (x.tags))) ELSE 0 END AS used
-            ) u
-            LEFT JOIN indicator_intel n ON n.indicator_id = i.id
-            WHERE i.last_seen > now() - interval '7 days' AND NOT i.demo {where_type}
-              AND (i.type <> 'hash' OR i.trusted OR l.ips >= 2)
-              AND (i.type <> 'hash' OR NOT {is_plain_web_hash("i.value")})
-              AND (i.type <> 'url' OR EXISTS (
-                    SELECT 1 FROM indicators h
-                    JOIN indicator_intel hn ON hn.indicator_id = h.id
-                         AND hn.source = 'urlhaus' AND hn.known
-                    WHERE h.type IN ('domain', 'ip') AND h.value = i.host))
-              AND u.used < :per_ip
-            GROUP BY i.id, l.ips, l.one, u.used
-            HAVING {having}
-            ORDER BY l.ips DESC, (i.role = 'download_host') DESC, i.sightings DESC, i.id
-            LIMIT :k
+            SELECT c.id, c.type, c.value, c.ips, host(c.one) AS one, c.fresh,
+                   CASE WHEN c.ips = 1 THEN {spent_sql("indicator_intel", "c.one")}
+                        ELSE 0 END AS used
+            FROM (
+                SELECT i.id, i.type, i.value, i.role, i.sightings, l.ips, l.one,
+                       COALESCE(array_agg(n.source) FILTER (WHERE {fresh}), '{{}}') AS fresh
+                FROM indicators i
+                CROSS JOIN LATERAL (
+                    SELECT count(DISTINCT s.src_ip) AS ips, min(s.src_ip) AS one
+                    FROM indicator_sessions s WHERE s.indicator_id = i.id
+                ) l
+                LEFT JOIN indicator_intel n ON n.indicator_id = i.id
+                WHERE i.last_seen > now() - interval '7 days' AND NOT i.demo {where_type}
+                  AND (i.type <> 'hash' OR i.trusted OR l.ips >= 2)
+                  AND (i.type <> 'hash' OR NOT {is_plain_web_hash("i.value")})
+                  AND (i.type <> 'url' OR EXISTS (
+                        SELECT 1 FROM indicators h
+                        JOIN indicator_intel hn ON hn.indicator_id = h.id
+                             AND hn.source = 'urlhaus' AND hn.known
+                        WHERE h.type IN ('domain', 'ip') AND h.value = i.host))
+                  AND NOT (l.ips = 1 AND l.one = ANY (CAST(:capped AS inet[])))
+                GROUP BY i.id, l.ips, l.one
+                HAVING {having}
+                ORDER BY l.ips DESC, (i.role = 'download_host') DESC, i.sightings DESC, i.id
+                LIMIT :k
+            ) c
+            ORDER BY c.ips DESC, (c.role = 'download_host') DESC, c.sightings DESC, c.id
             """  # noqa: S608 - fixed fragments chosen above, no user input
         )
         async with self.factory() as session:
-            rows = (await session.execute(stmt, {"k": limit, "per_ip": PER_SOURCE_PER_DAY})).all()
+            capped = await capped_sources(session, "indicator_intel", PER_SOURCE_PER_DAY)
+            rows = (await session.execute(stmt, {"k": limit, "capped": capped})).all()
         out: list[Candidate] = []
         batch: dict[str, int] = {}  # single-source lookups already picked in this batch
         for r in rows:
