@@ -31,7 +31,10 @@
 #core: #      from the tunnel is dropped, so the sensors host reaches no other published port, no
 #core: #      host service and no LAN address through the core. Nothing but the tunnel may open a
 #core: #      connection to the relay (sp-link), the relay networks never talk to the host and
-#core: #      nothing new leaves sp-link.
+#core: #      nothing new leaves sp-link. Rendered with --sensors-ip, the tunnel rules match the
+#core: #      sensors host's tunnel address only (ip saddr $SENSORS_IP on each of them), so
+#core: #      other peers on the same interface (an admin laptop) keep their access to the host;
+#core: #      they still cannot open a connection to the relay.
 #sensors: #   7. Split node (M39), sensors host: the relay networks never talk to the host, and the
 #sensors: #      relay uplink (sp-linkup) may only open TCP to the core's tunnel address and port
 #sensors: #      (LINK_IP, LINK_PORT).
@@ -77,6 +80,9 @@ define HUBGATE_DNS = { 127.0.0.1 }
 #core: # --tunnel-if IF [--link-port N]). The relay itself listens on 6379 inside its container.
 #core: define TUNNEL_IF = "wg0"
 #core: define LINK_PORT = 6379
+#core: # The sensors host's tunnel address (--sensors-ip IP); without it the line is left out and
+#core: # the rules apply to every peer on TUNNEL_IF.
+#core: define SENSORS_IP = 127.0.0.1
 #sensors: # The core's tunnel address and link port (--sensors-link IP:PORT).
 #sensors: define LINK_IP = 127.0.0.1
 #sensors: define LINK_PORT = 6379
@@ -171,7 +177,7 @@ table inet suckerpot_host {
 #core:     #     relay: nothing new.
 #core:     iifname $TUNNEL_IF oifname "sp-link" ct state new tcp dport 6379 counter accept
 #core:     iifname $TUNNEL_IF ct state new counter drop
-#core:     oifname "sp-link" iifname != $TUNNEL_IF ct state new counter drop
+#core:     oifname "sp-link" ct state new counter drop
 #core:     iifname "sp-link" counter drop
 #sensors:
 #sensors:     # (7) Split node (M39), sensors host: the relay uplink may only open TCP to the core's

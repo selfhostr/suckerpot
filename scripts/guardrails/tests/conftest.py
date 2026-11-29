@@ -68,6 +68,12 @@ case "$*" in
     exit 1 ;;
   "volume ls "*) for v in $SHIM_EXISTING_VOLUMES; do echo "$v"; done ;;
   "ps -a "*) [ -z "${SHIM_PROJECT_CONTAINERS:-}" ] || echo "${SHIM_PROJECT_CONTAINERS}" ;;
+  # SHIM_SERVICE_CONTAINERS: "service=id ..." answered to a lookup by compose service label.
+  "ps -aq "*)
+    for c in ${SHIM_SERVICE_CONTAINERS:-}; do
+      case "$*" in *"com.docker.compose.service=${c%%=*}"|*"com.docker.compose.service=${c%%=*} "*) echo "${c#*=}" ;; esac
+    done ;;
+  "network ls -q "*) [ -z "${SHIM_NETWORKS:-}" ] || echo "$SHIM_NETWORKS" ;;
   "volume create "*) echo "${3:-}" ;;
   "pull "* | "build "*) ;;
   "run "*api.hashpw*)
