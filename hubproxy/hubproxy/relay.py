@@ -11,7 +11,9 @@ Two instances run on a split node:
 - ``sensorlink`` on the sensors host: from the sensors' internal networks (alias ``redis``) to the
   core's tunnel address.
 
-``--health`` checks that the relay accepts on its own port (the container healthcheck).
+``--health`` checks that the relay listens on its own port (the container healthcheck). It reads
+the kernel's socket table and never connects: a connection would make the relay open one to the
+target, every 30 s (a TLS handshake error on Valkey, and one tunnel connection on a sensors host).
 ``--probe`` opens one TCP connection to the target and closes it (``just status`` on a sensors
 host): exit 0 when the core answered.
 """
@@ -29,6 +31,7 @@ import sys
 from collections.abc import Mapping
 from contextlib import suppress
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from .config import ConfigError
 
@@ -222,13 +225,25 @@ async def probe(settings: RelaySettings, wait_s: float = 5.0) -> bool:
     return True
 
 
-def health(port: int, timeout: float = 3.0) -> bool:
-    """The relay accepts on its own port (loopback only)."""
-    try:
-        with socket.create_connection(("127.0.0.1", port), timeout=timeout):
-            return True
-    except OSError:
-        return False
+_TCP_LISTEN = "0A"
+
+
+def health(port: int, tables: tuple[str, ...] = ("/proc/net/tcp", "/proc/net/tcp6")) -> bool:
+    """A socket of this network namespace listens on ``port`` (read from the kernel's TCP
+    tables). No connection is made, so the relay never opens one to its target for a check."""
+    want = f"{port:04X}"
+    for table in tables:
+        try:
+            # Read only: the static tests forbid open() (it could write) in the proxy's code.
+            rows = Path(table).read_text(encoding="ascii").splitlines()[1:]
+        except OSError:
+            continue
+        for row in rows:
+            cols = row.split()
+            # sl local_address rem_address st ...: local_address is HEXADDR:HEXPORT.
+            if len(cols) > 3 and cols[3] == _TCP_LISTEN and cols[1].rpartition(":")[2] == want:
+                return True
+    return False
 
 
 async def run(settings: RelaySettings) -> None:

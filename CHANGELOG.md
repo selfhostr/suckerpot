@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ### Fixed
 
 - Rollback: `just rollback` restores the pre-update dump with the `restore-db.sh` of the version it leaves, copied aside (with `scripts/lib/`) before the older code is checked out. It ran the older checkout's script, which cannot restore a dump whose TimescaleDB version differs from the database's: after an update to v0.16.2 or later moved the extension (its `migrate` updates it), a rollback that had to restore the database failed at step 3, with the older code and images already back and the newer schema still in the database. `just update` now records the extension version in `last-update.json` (`timescaledb_before`), and the rollback prints a warning when it differs from the live one. See [Rollback](docs/updates.md#rollback).
+- Split node: the `corelink` and `sensorlink` health check reads the kernel's socket table instead of connecting to the relay. Each check made the relay open a connection to its target every 30 s: a TLS handshake error on Valkey, and one tunnel connection on the sensors host.
 
 ## [0.16.3] - 2026-11-29
 
