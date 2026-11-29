@@ -182,6 +182,9 @@ services:
       HUB_TRAP_PACK_KEY: ${HUB_TRAP_PACK_KEY:-}
       HUB_TRAP_PACK_REPO: ${HUB_TRAP_PACK_REPO:-selfhostr/suckerpot}
       HUB_TRAP_RELAY_INTERVAL_S: ${HUB_TRAP_RELAY_INTERVAL_S:-600}
+      # true: refuse to go online without a proxy (hub/hub/egress_check.py). Set it in .env of a
+      # hub that shares its public address with a node (README, "VPN egress").
+      HUB_EGRESS_REQUIRE_PROXY: ${HUB_EGRESS_REQUIRE_PROXY:-}
     healthcheck:
       test: ["CMD", "python", "-m", "hub.worker", "--health"]
       interval: 60s
@@ -215,6 +218,7 @@ services:
     environment:
       <<: *feed-env
       HUB_ROLE: ${HUB_ROLE:-auto}
+      HUB_EGRESS_REQUIRE_PROXY: ${HUB_EGRESS_REQUIRE_PROXY:-}
       # M40: promote and epoch bump only (pg_promote and the epoch row belong to the owner).
       HUB_OWNER_DATABASE_URL: postgresql+asyncpg://hub:${HUB_DB_PASSWORD:?HUB_DB_PASSWORD must be set}@hub-db:5432/hub
       HUB_WORKER_DATABASE_URL: postgresql+asyncpg://hub_worker:${HUB_WORKER_DB_PASSWORD:?HUB_WORKER_DB_PASSWORD must be set}@hub-db:5432/hub
@@ -362,5 +366,7 @@ networks:
     internal: true
   hub-internal:
     internal: true
+  # Direct route out. With HUB_EGRESS_REQUIRE_PROXY=true it is internal: no route out at all.
   hub-out:
     driver: bridge
+    internal: ${HUB_EGRESS_REQUIRE_PROXY:-false}

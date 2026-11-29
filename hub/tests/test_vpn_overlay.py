@@ -23,6 +23,7 @@ import yaml
 HUB = Path(__file__).resolve().parents[1]
 ROOT = HUB.parent
 BASE, TUNNEL, VPN = "docker-compose.yml", "docker-compose.tunnel.yml", "docker-compose.vpn.yml"
+COMPOSE_FILE = f"{BASE}:{TUNNEL}:{VPN}"
 PROXY = "http://egress:${HUB_VPN_PROXY_PASSWORD:?HUB_VPN_PROXY_PASSWORD must be set}@hub-vpn:8888"
 WG_VARS = (
     "HUB_VPN_WG_PRIVATE_KEY",
@@ -120,12 +121,25 @@ def test_egress_clients_are_on_internal_networks_only_with_the_proxy_set() -> No
         env = svc["environment"]
         assert env["HTTPS_PROXY"] == PROXY and env["HTTP_PROXY"] == PROXY
         assert env["NO_PROXY"] == "hub-db,localhost,127.0.0.1"
+        assert env["HUB_EGRESS_REQUIRE_PROXY"] == "true"
+        assert svc["dns"] == ["127.0.0.1"]
         assert svc["depends_on"] == {"hub-vpn": {"condition": "service_healthy"}}
     nets = doc["networks"]
     assert nets["hub-egress"]["internal"] is True
+    assert nets["hub-egress"]["driver_opts"] == {
+        "com.docker.network.bridge.gateway_mode_ipv4": "isolated"
+    }
     assert nets["hub-out"] == {"internal": True}
     assert not nets["hub-vpn-uplink"].get("internal")
     assert doc["services"]["hub-vpn"]["networks"] == ["hub-vpn-uplink", "hub-egress"]
+
+
+def test_base_file_passes_the_proxy_requirement_and_closes_hub_out_with_it() -> None:
+    base = _load(HUB / BASE)
+    for name in ("hub-worker", "hub-admin"):
+        env = base["services"][name]["environment"]
+        assert env["HUB_EGRESS_REQUIRE_PROXY"] == "${HUB_EGRESS_REQUIRE_PROXY:-}", name
+    assert base["networks"]["hub-out"]["internal"] == "${HUB_EGRESS_REQUIRE_PROXY:-false}"
 
 
 def test_env_example_documents_the_vpn_variables() -> None:
@@ -133,12 +147,16 @@ def test_env_example_documents_the_vpn_variables() -> None:
     for var in (*WG_VARS, "HUB_VPN_PROXY_PASSWORD"):
         assert re.search(rf"^#{var}=", example, flags=re.M), var
     assert "docker-compose.vpn.yml" in example
+    assert re.search(rf"^#COMPOSE_FILE={re.escape(COMPOSE_FILE)}$", example, flags=re.M)
+    assert re.search(r"^#HUB_EGRESS_REQUIRE_PROXY=true$", example, flags=re.M)
 
 
 def test_readme_forbids_direct_egress_behind_a_node_address() -> None:
     readme = (HUB / "README.md").read_text(encoding="utf-8")
     assert "docker-compose.vpn.yml" in readme
     assert "must not use direct egress" in readme
+    assert f"COMPOSE_FILE={COMPOSE_FILE}" in readme
+    assert "HUB_EGRESS_REQUIRE_PROXY=true" in readme
 
 
 # --- rendering with docker compose ---
@@ -198,8 +216,10 @@ def _render(
     )
 
 
-def _config(tmp_path: Path, files: list[str]) -> dict[str, Any]:
-    out = _render(tmp_path, files)
+def _config(
+    tmp_path: Path, files: list[str], extra: dict[str, str] | None = None
+) -> dict[str, Any]:
+    out = _render(tmp_path, files, extra=extra)
     assert out.returncode == 0, out.stderr
     doc = json.loads(out.stdout)
     assert isinstance(doc, dict)
@@ -267,20 +287,66 @@ def test_rendered_vpn_mode_refuses_a_missing_setting(tmp_path: Path, var: str) -
 
 
 @needs_compose
-def test_rendered_wrong_file_order_still_has_no_direct_route(tmp_path: Path) -> None:
+def test_rendered_wrong_file_order_keeps_the_proxy_and_has_no_direct_route(
+    tmp_path: Path,
+) -> None:
     """The tunnel overlay after the vpn one puts the worker back on hub-out, which the vpn overlay
-    made internal: no route out at all (fail closed), never direct egress."""
+    made internal: no route out at all (fail closed), never direct egress. The proxy variables
+    still name hub-vpn and the requirement stays on, so nothing resolves or leaves locally."""
     doc = _config(tmp_path, [BASE, VPN, TUNNEL])
     for name in ("hub-worker", "hub-admin"):
-        nets = doc["services"][name]["networks"]
-        assert all(doc["networks"][n].get("internal") for n in nets), name
+        svc = doc["services"][name]
+        assert all(doc["networks"][n].get("internal") for n in svc["networks"]), name
+        assert svc["environment"]["HTTPS_PROXY"] == "http://egress:testpassword@hub-vpn:8888"
+        assert svc["environment"]["HTTP_PROXY"] == svc["environment"]["HTTPS_PROXY"]
+        assert svc["environment"]["HUB_EGRESS_REQUIRE_PROXY"] == "true"
+        assert svc["dns"] == ["127.0.0.1"]
     assert _open_networks(doc) == {"hub-public", "hub-vpn-uplink"}
 
 
 @needs_compose
+def test_rendered_compose_file_from_env_loads_every_overlay(tmp_path: Path) -> None:
+    """COMPOSE_FILE in .env: a plain command (no -f) renders the full VPN mode."""
+    doc = _config(tmp_path, [], extra={"COMPOSE_FILE": COMPOSE_FILE})
+    assert "hub-vpn" in doc["services"]
+    worker = doc["services"]["hub-worker"]
+    assert set(worker["networks"]) == {"hub-internal", "hub-egress"}
+    assert worker["environment"]["HTTPS_PROXY"] == "http://egress:testpassword@hub-vpn:8888"
+    assert doc["services"]["caddy"]["ports"][0]["target"] == 8080  # the tunnel overlay too
+
+
+@needs_compose
+@pytest.mark.parametrize("files", [[BASE], [BASE, TUNNEL]], ids=["base", "base+tunnel"])
+def test_rendered_command_without_the_vpn_overlay_fails_closed(
+    tmp_path: Path, files: list[str]
+) -> None:
+    """The operator's .env, but a command without docker-compose.vpn.yml: the worker gets the
+    requirement, and hub-out has no route out. With the tunnel overlay, the proxy variables
+    still name hub-vpn as well."""
+    doc = _config(tmp_path, files, extra={"HUB_EGRESS_REQUIRE_PROXY": "true"})
+    assert "hub-vpn" not in doc["services"]
+    assert doc["networks"]["hub-out"]["internal"] is True
+    assert _open_networks(doc) == {"hub-public"}
+    for name in ("hub-worker", "hub-admin"):
+        env = doc["services"][name]["environment"]
+        assert env["HUB_EGRESS_REQUIRE_PROXY"] == "true", name
+        expected = "http://egress:testpassword@hub-vpn:8888" if TUNNEL in files else None
+        assert env.get("HTTPS_PROXY") == expected, name
+
+
+@needs_compose
+def test_rendered_requirement_rejects_a_value_compose_cannot_read(tmp_path: Path) -> None:
+    out = _render(tmp_path, [BASE], extra={"HUB_EGRESS_REQUIRE_PROXY": "1"})
+    assert out.returncode != 0 and "networks.hub-out.internal" in out.stderr
+
+
+@needs_compose
 def test_rendered_tunnel_without_vpn_is_unchanged(tmp_path: Path) -> None:
-    """Without the vpn overlay: no hub-vpn, and the direct route of a hub on its own address."""
-    doc = _config(tmp_path, [BASE, TUNNEL])
+    """Without the vpn overlay and its settings: no hub-vpn, and the direct route of a hub on
+    its own address."""
+    out = _render(tmp_path, [BASE, TUNNEL], drop=(*WG_VARS, "HUB_VPN_PROXY_PASSWORD"))
+    assert out.returncode == 0, out.stderr
+    doc = json.loads(out.stdout)
     assert "hub-vpn" not in doc["services"]
     assert _members(doc, "hub-out") == {"hub-worker", "hub-admin"}
     assert not doc["networks"]["hub-out"].get("internal")

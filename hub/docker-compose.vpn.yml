@@ -1,24 +1,33 @@
 # VPN egress overlay: the hub's own WireGuard tunnel, the only way out for the worker and the admin
 # CLI. Use it whenever the hub host shares its public address with a node (for example a hub VM
 # behind the same home router as the sensors): direct egress would send RDAP lookups, report mail,
-# list fetches and abuse.ch submissions from that address. Put it LAST:
+# list fetches and abuse.ch submissions from that address. Such a hub must also use the tunnel
+# overlay, so that Caddy publishes no 80/443 and asks for no certificate from that address.
 #
-#   docker compose -f docker-compose.yml -f docker-compose.tunnel.yml -f docker-compose.vpn.yml up -d --build
+# Put these three lines in hub/.env, so that EVERY plain `docker compose` command (up, run --rm
+# hub-admin, pull, ...) loads all three files; a command without this overlay would recreate the
+# worker with no proxy (it then refuses to go online: HUB_EGRESS_REQUIRE_PROXY):
 #
-# (without the tunnel overlay: -f docker-compose.yml -f docker-compose.vpn.yml)
+#   COMPOSE_FILE=docker-compose.yml:docker-compose.tunnel.yml:docker-compose.vpn.yml
+#   HUB_EGRESS_REQUIRE_PROXY=true
+#   (and the HUB_VPN_* settings, see .env.example)
+#
+# then `docker compose up -d --build`. With explicit -f flags, put this file LAST.
 #
 # What it adds:
 # - hub-vpn: the node's vpn service (same gluetun image pinned by digest, same entrypoint and
 #   health check from ../vpn/) with the WireGuard settings of hub/.env. It serves an
 #   authenticated HTTP proxy on hub-egress (internal) and is the only member of hub-vpn-uplink.
 # - hub-worker and hub-admin: on hub-internal and hub-egress only (both internal: no default
-#   route), with HTTPS_PROXY/HTTP_PROXY pointing at hub-vpn. The worker's egress check
-#   (hub/hub/egress_check.py) runs as with any proxy: a default route still makes it refuse to start.
+#   route), no external DNS, with HTTPS_PROXY/HTTP_PROXY pointing at hub-vpn and
+#   HUB_EGRESS_REQUIRE_PROXY=true. The egress check (hub/hub/egress_check.py) refuses to go online
+#   with a default route, or without a proxy.
 # - hub-out becomes internal, so even a wrong file order leaves no direct route out.
 # Every WireGuard value and the proxy password are required: compose refuses to start without
 # them. HUB_EGRESS_PROXY and HUB_EGRESS_NETWORK (an external proxy) must stay unset with this
 # overlay: compose refuses to start when either is set.
-# Needs Docker Compose 2.24 or newer (!override).
+# Needs Docker Compose 2.24 or newer (!override) and Docker Engine 28 or newer (isolated gateway
+# mode; it also has the fix for CVE-2024-29018, external DNS from internal networks).
 
 x-vpn-only: &vpn-only
   # Fails when an external proxy is also configured: one egress path, never two.
@@ -26,10 +35,15 @@ x-vpn-only: &vpn-only
   HTTPS_PROXY: http://egress:${HUB_VPN_PROXY_PASSWORD:?HUB_VPN_PROXY_PASSWORD must be set}@hub-vpn:8888
   HTTP_PROXY: http://egress:${HUB_VPN_PROXY_PASSWORD:?HUB_VPN_PROXY_PASSWORD must be set}@hub-vpn:8888
   NO_PROXY: hub-db,localhost,127.0.0.1
+  # Refuse to go online without a proxy (hub/hub/egress_check.py), even if a later file blanks it.
+  HUB_EGRESS_REQUIRE_PROXY: "true"
 
 services:
   hub-worker:
     networks: !override [hub-internal, hub-egress]
+    # Docker's embedded resolver still answers service names (hub-db, hub-vpn); external names
+    # are never resolved here, only by the proxy, through the tunnel.
+    dns: ["127.0.0.1"]
     environment:
       <<: *vpn-only
     depends_on:
@@ -38,6 +52,9 @@ services:
 
   hub-admin:
     networks: !override [hub-internal, hub-egress]
+    # Docker's embedded resolver still answers service names (hub-db, hub-vpn); external names
+    # are never resolved here, only by the proxy, through the tunnel.
+    dns: ["127.0.0.1"]
     environment:
       <<: *vpn-only
     depends_on:
@@ -140,6 +157,10 @@ networks:
   hub-egress:
     internal: true
     enable_ipv6: false
+    driver_opts:
+      # The host keeps no address on this bridge (Docker Engine 28 or later), like the node's
+      # egress-proxy network.
+      com.docker.network.bridge.gateway_mode_ipv4: isolated
   # No direct route out in this mode, whatever the file order.
   hub-out:
     internal: true
