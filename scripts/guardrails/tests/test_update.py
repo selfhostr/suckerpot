@@ -200,7 +200,10 @@ def calls_of(sb: Sandbox) -> list[str]:
 
 
 def write_state(
-    sb: Sandbox, dump: str = "suckerpot-preupdate-20261101T020000Z.dump", alembic: str | None = None
+    sb: Sandbox,
+    dump: str = "suckerpot-preupdate-20261101T020000Z.dump",
+    alembic: str | None = None,
+    tsdb: str | None = None,
 ) -> None:
     state = sb.root / ".suckerpot-state"
     state.mkdir(exist_ok=True)
@@ -212,6 +215,7 @@ def write_state(
         '  "mode": "images",\n'
         f'  "dump": "{dump}",\n'
         + (f'  "alembic_before": "{alembic}",\n' if alembic else "")
+        + (f'  "timescaledb_before": "{tsdb}",\n' if tsdb else "")
         + '  "target": "v0.9.0",\n'
         '  "at": "2026-11-01T02:00:00Z",\n'
         '  "images": {\n  }\n}\n'
@@ -644,6 +648,26 @@ def test_the_state_file_records_the_alembic_revision_before_the_update(sandbox: 
     assert '"alembic_before": "a1b2c3d4"' in state
 
 
+def test_the_state_file_records_the_timescaledb_version_before_the_update(
+    sandbox: Sandbox,
+) -> None:
+    prepare(sandbox)
+    sandbox.env["SHIM_ALEMBIC"] = "a1b2c3d4"
+    sandbox.env["SHIM_TSDB"] = "2.17.2"
+    rc, out = run_update(sandbox, "--yes")
+    assert rc == 0, out
+    state = (sandbox.root / ".suckerpot-state" / "last-update.json").read_text()
+    assert '"timescaledb_before": "2.17.2"' in state
+    # An unreadable or odd answer is recorded as unknown, never as it is.
+    sandbox.env["SHIM_TSDB"] = "2.17.2; DROP"
+    sandbox.git_set("head", OLD)
+    (sandbox.root / ".suckerpot-state" / "last-update.json").unlink()
+    rc, out = run_update(sandbox, "--yes")
+    assert rc == 0, out
+    state = (sandbox.root / ".suckerpot-state" / "last-update.json").read_text()
+    assert '"timescaledb_before": ""' in state
+
+
 # ------------------------------------------------------------------ rollback and the database
 
 
@@ -715,6 +739,53 @@ def test_rollback_keep_db_works_without_a_dump(sandbox: Sandbox) -> None:
     rollback_sandbox(sandbox, None, dump="")
     assert sandbox.run("scripts/rollback.sh", "--yes").returncode != 0
     assert sandbox.run("scripts/rollback.sh", "--yes", "--keep-db").returncode == 0
+
+
+def test_rollback_restores_with_the_restore_script_of_the_version_it_leaves(
+    sandbox: Sandbox,
+) -> None:
+    """The newer migrate may have updated TimescaleDB: the older restore-db.sh cannot restore the
+    dump then, so the rollback keeps a copy of the current one (with scripts/lib/) and runs it on
+    this checkout after the older code is back."""
+    prepare(sandbox)
+    sandbox.write_env(ENV.replace("v0.8.0", "v0.9.0"))
+    write_state(sandbox, alembic="a1b2c3d4", tsdb="2.17.2")
+    sandbox.env["SHIM_ALEMBIC"] = "e5f6a7b8"
+    sandbox.env["SHIM_TSDB"] = "2.24.0"
+    (sandbox.root / "scripts" / "restore-db.sh").write_text(
+        'lib=no; [ -f "$(dirname "$0")/lib/engine.sh" ] && lib=yes\n'
+        'echo "restore-db-new $* root=$SUCKERPOT_RESTORE_ROOT lib=$lib at=$0" >> "$SHIM_LOG"\n'
+    )
+    # Checking out the older code replaces restore-db.sh by the older one (here: not runnable).
+    sandbox.git_set("rewrites", "scripts/restore-db.sh\n")
+    proc = sandbox.run("scripts/rollback.sh", "--yes")
+    out = proc.stdout + proc.stderr
+    assert proc.returncode == 0, out
+    assert (sandbox.root / "scripts" / "restore-db.sh").read_text() == "content\n"
+    runs = [c for c in sandbox.calls() if c.startswith("restore-db-new")]
+    assert len(runs) == 1, sandbox.calls()
+    run = runs[0]
+    assert run.startswith("restore-db-new --yes volume:suckerpot-preupdate-20261101T020000Z.dump ")
+    assert f"root={sandbox.root}" in run
+    assert "lib=yes" in run
+    copy = Path(run.split(" at=", 1)[1])
+    assert sandbox.root not in copy.parents
+    assert not copy.exists()  # removed when the rollback ends
+    joined = "\n".join(sandbox.calls())
+    assert joined.index("git checkout") < joined.index("restore-db-new")
+    assert joined.index("cosign") < joined.index("restore-db-new")
+    assert "taken with TimescaleDB 2.17.2 and the database now runs 2.24.0" in proc.stdout
+
+
+def test_rollback_says_nothing_about_timescaledb_when_it_did_not_move(sandbox: Sandbox) -> None:
+    rollback_sandbox(sandbox, "a1b2c3d4")
+    write_state(sandbox, alembic="a1b2c3d4", tsdb="2.24.0")
+    sandbox.env["SHIM_ALEMBIC"] = "e5f6a7b8"
+    sandbox.env["SHIM_TSDB"] = "2.24.0"
+    proc = sandbox.run("scripts/rollback.sh", "--yes")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert restored(sandbox)
+    assert "TimescaleDB" not in proc.stdout
 
 
 def test_rollback_documents_and_validates_its_flags(sandbox: Sandbox) -> None:

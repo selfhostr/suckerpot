@@ -682,6 +682,8 @@ def test_an_update_from_v0_12_1_runs_the_same_docker_calls(sandbox: Sandbox) -> 
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert "engine.sh" in (sandbox.root / "scripts/lib/env.sh").read_text()
     want = json.loads(FIXTURE.read_text())["update_images"]["calls"]
+    # v0.12.1 did not record the TimescaleDB version before the update (added later).
+    want = [c for c in want if "SELECT extversion FROM pg_extension" not in c]
     assert sorted(_norm(sandbox, sandbox.docker_calls())) == sorted(want)
     env = (sandbox.root / ".env").read_text()
     assert re.findall(r"^SUCKERPOT_ENGINE=.*$", env, re.M) == ["SUCKERPOT_ENGINE=docker"]

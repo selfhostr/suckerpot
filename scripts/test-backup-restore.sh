@@ -14,7 +14,10 @@
 #   5. negative case: a truncated copy of the dump must make restore-db.sh fail while the live
 #      database keeps its rows and ingest and api keep running;
 #   6. a dump made with an older TimescaleDB version (one the image still ships) is restored and
-#      ends at the image's version; a dump of a version the image does not ship is refused;
+#      ends at the image's version; a dump of a version the image does not ship is refused. The
+#      older dump is restored the way scripts/rollback.sh does it after an update moved the
+#      extension: by a copy of restore-db.sh (and scripts/lib/) outside the checkout, pointed at
+#      it with SUCKERPOT_RESTORE_ROOT;
 #   7. fresh host: the first dump is restored into a new, empty database volume where no migration
 #      ran and the restricted roles do not exist yet.
 # The project is always torn down at the end.
@@ -292,7 +295,9 @@ check_eq "the old database runs the old TimescaleDB" "$old_ts" "$(dbq "$olddb" -
 # shellcheck disable=SC2016 # expanded inside the container
 dump_old() { dc exec -T db sh -c 'PGPASSWORD="$POSTGRES_PASSWORD" exec pg_dump -Fc -h 127.0.0.1 -U "$POSTGRES_USER" -d "$0"' "$olddb"; }
 dump_old > "$tmp/old.dump"
-bash scripts/restore-db.sh --yes "$tmp/old.dump" | tee "$tmp/old.log"
+mkdir -p "$tmp/copy/scripts"
+cp scripts/restore-db.sh "$tmp/copy/scripts/" && cp -R scripts/lib "$tmp/copy/scripts/lib"
+SUCKERPOT_RESTORE_ROOT="$PWD" bash "$tmp/copy/scripts/restore-db.sh" --yes "$tmp/old.dump" | tee "$tmp/old.log"
 grep -q "updating TimescaleDB in the side database from $old_ts to $image_ts" "$tmp/old.log" || die "the restore did not update the extension"
 check_eq "the restored database runs the image's TimescaleDB" "$image_ts" "$(dbq "$db" -c "SELECT extversion FROM pg_extension WHERE extname = 'timescaledb'")"
 check_eq "the old dump's events are there" 7 "$(dbq "$db" -c "SELECT count(*) FROM events")"

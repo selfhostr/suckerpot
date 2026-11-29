@@ -18,6 +18,11 @@
 #
 # RESTORING THE DATABASE REPLACES IT with the dump. Events received between the dump and now are
 # lost. It asks you to type "rollback"; restoring the dump then asks its own confirmation.
+#
+# The dump is restored by the restore-db.sh of the version being LEFT (copied with scripts/lib/
+# before the older code is checked out), not by the older one: the migrate step of the newer
+# version may have updated the TimescaleDB extension, and only a restore-db.sh that knows the
+# dump's extension version (v0.16.2+) can restore it. The restore then runs the older migrate.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -117,6 +122,12 @@ if [ "$restore_db" = 1 ]; then
     || die "the last update was made without a backup, so there is no database to restore (use --keep-db to roll back the code only)"
 fi
 
+# The TimescaleDB version the dump was taken with (recorded by update.sh) and the live one.
+tsdb_before=$(state_get "$STATE" timescaledb_before)
+[[ $tsdb_before =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || tsdb_before=""
+tsdb_now=""
+[ "$restore_db" != 1 ] || tsdb_now=$(db_timescaledb_version)
+
 # The dump must still be there BEFORE anything is changed (code, images or database).
 if [ "$restore_db" = 1 ]; then
   db_image=$(engine_image "$(awk '/^  db:/ {indb=1} indb && /image: / {print $2; exit}' docker-compose.yml)")
@@ -135,6 +146,10 @@ echo "  images:   $mode mode, then $([ "$mode" = images ] && echo 'pull' || echo
 [ "$switched" = 0 ] || echo "  mode:     back from the release images to the source build (the update switched it)"
 if [ "$restore_db" = 1 ]; then
   echo "  database: REPLACED by the dump $dump ($db_reason)"
+  if [ -n "$tsdb_before" ] && [ -n "$tsdb_now" ] && [ "$tsdb_before" != "$tsdb_now" ]; then
+    echo "  WARNING:  the dump was taken with TimescaleDB $tsdb_before and the database now runs $tsdb_now."
+    echo "            The restore loads the dump at $tsdb_before, then updates it to the db image's version."
+  fi
   echo
   echo "Events received since that dump are lost."
 else
@@ -144,6 +159,18 @@ if [ "$assume_yes" = 0 ]; then
   printf 'Type "rollback" to continue: '
   read -r answer || answer=""
   [ "$answer" = "rollback" ] || { echo "aborted"; exit 1; }
+fi
+
+# Keep the restore-db.sh of this (newer) version: the older checkout's may not know the dump's
+# TimescaleDB version (see the header).
+restore_dir=""
+if [ "$restore_db" = 1 ]; then
+  restore_dir=$(mktemp -d "${TMPDIR:-/tmp}/suckerpot-rollback.XXXXXX")
+  trap 'rm -rf "$restore_dir"' EXIT
+  if ! { mkdir "$restore_dir/scripts" && cp scripts/restore-db.sh "$restore_dir/scripts/restore-db.sh" \
+    && cp -R scripts/lib "$restore_dir/scripts/lib"; }; then
+    die "could not keep a copy of scripts/restore-db.sh. Nothing was changed."
+  fi
 fi
 
 echo "[1/4] Restoring the previous code"
@@ -194,11 +221,9 @@ fi
 
 if [ "$restore_db" = 1 ]; then
   echo "[3/4] Restoring the database from $dump"
-  if [ "$assume_yes" = 1 ]; then
-    bash scripts/restore-db.sh --yes "volume:$dump"
-  else
-    bash scripts/restore-db.sh "volume:$dump"
-  fi
+  restore_args=("volume:$dump")
+  [ "$assume_yes" = 0 ] || restore_args=(--yes "volume:$dump")
+  SUCKERPOT_RESTORE_ROOT="$PWD" bash "$restore_dir/scripts/restore-db.sh" "${restore_args[@]}"
 else
   echo "[3/4] Keeping the database ($db_reason)"
 fi

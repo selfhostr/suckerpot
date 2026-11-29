@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- Rollback: `just rollback` restores the pre-update dump with the `restore-db.sh` of the version it leaves, copied aside (with `scripts/lib/`) before the older code is checked out. It ran the older checkout's script, which cannot restore a dump whose TimescaleDB version differs from the database's: after an update to v0.16.2 or later moved the extension (its `migrate` updates it), a rollback that had to restore the database failed at step 3, with the older code and images already back and the newer schema still in the database. `just update` now records the extension version in `last-update.json` (`timescaledb_before`), and the rollback prints a warning when it differs from the live one. See [Rollback](docs/updates.md#rollback).
+
 ## [0.16.3] - 2026-11-29
 
 ### Added

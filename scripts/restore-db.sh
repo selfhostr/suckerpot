@@ -40,11 +40,22 @@
 #
 # The restore needs room for a second copy of the database. Sensors keep running; their events
 # wait in Redis and are ingested afterwards.
+#
+# SUCKERPOT_RESTORE_ROOT names the checkout to work on (its docker-compose.yml, .env and compose
+# project) when this script runs from a copy elsewhere: scripts/rollback.sh copies the restore-db.sh
+# of the version it leaves (with scripts/lib/) before it checks out the older code, so the dump is
+# restored by the script that knows the TimescaleDB version handling above. The script sources its
+# libraries from its own folder.
 set -euo pipefail
 
-cd "$(dirname "$0")/.."
+here=$(cd "$(dirname "$0")" && pwd -P)
+cd "${SUCKERPOT_RESTORE_ROOT:-$here/..}"
+if [ ! -f docker-compose.yml ]; then
+  echo "restore: no docker-compose.yml in $(pwd -P) (SUCKERPOT_RESTORE_ROOT must name the checkout)" >&2
+  exit 2
+fi
 # shellcheck source=scripts/lib/env.sh
-. scripts/lib/env.sh
+. "$here/lib/env.sh"
 if ! engine_ready; then
   echo "restore: $ENGINE_UNREADY_MSG" >&2
   exit 1

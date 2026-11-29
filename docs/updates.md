@@ -288,6 +288,7 @@ SQL
   "version_before": "",
   "dump": "suckerpot-preupdate-20261102T031500Z.dump",
   "alembic_before": "3f1a9c0d2b7e",
+  "timescaledb_before": "2.22.1",
   "target": "v0.9.0",
   "at": "2026-11-02T03:15:00Z",
   "completed": false,
@@ -297,7 +298,7 @@ SQL
 }
 ```
 
-It is a record for `just rollback`. It has no password and no secret. `mode` is the install mode before the update; `switched_to_images` is `1` after `just update --images` on a source install, with the image prefix and version `.env` had before (empty when unset). Step 9 changes `"completed": false` to `"completed": true`.
+It is a record for `just rollback`. It has no password and no secret. `mode` is the install mode before the update; `switched_to_images` is `1` after `just update --images` on a source install, with the image prefix and version `.env` had before (empty when unset). `timescaledb_before` is the TimescaleDB extension version of the database when the dump was taken (empty on a sensors host, or when it could not be read). Step 9 changes `"completed": false` to `"completed": true`.
 
 ## The unfinished-update lock
 
@@ -343,13 +344,15 @@ Events received since that dump are lost.
 Type "rollback" to continue:
 ```
 
+When the update also moved the TimescaleDB extension (the `migrate` step of v0.16.2 and later updates it to the db image's version), a `WARNING:` line under the database line names both versions: the restore then loads the dump at its own version and updates it to the image's version, as `just restore` does.
+
 When the schema did not move, the database line reads `database: KEPT as it is, no event is lost`. After you confirm, it runs four steps:
 
 | Step | Action |
 | --- | --- |
 | `[1/4]` | Checks out the previous code, on its branch when it had one. |
 | `[2/4]` | Restores the previous version in `.env`. In images mode it verifies the old images and pulls them by digest. In source mode it rebuilds. After an update with `--images`, it first puts the source mode and the image settings of `.env` back. |
-| `[3/4]` | Restores the database from the dump, only when the schema moved (or with `--restore-db`). `scripts/restore-db.sh` asks its own confirmation. |
+| `[3/4]` | Restores the database from the dump, only when the schema moved (or with `--restore-db`). `scripts/restore-db.sh` asks its own confirmation. It is the `restore-db.sh` of the version you leave, copied aside before step 1, not the older one: an older one may not know how to restore a dump whose TimescaleDB version differs from the database's. The `migrate` it runs at the end is the older version's. |
 | `[4/4]` | Starts the stack and waits until every service is healthy. |
 
 ### What a rollback costs
