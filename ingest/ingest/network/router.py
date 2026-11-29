@@ -11,6 +11,8 @@ checked against the pinned key set by ``HubClient``; this module only decides th
   six hours.
 * The epoch is the node-side fence: the highest epoch seen in any verified answer. A hub that says
   ``active`` with a lower epoch is an old primary that came back without a fence, never chosen.
+  When a scan finds the hub in use in that state and no hub meets the fence, the node stops using
+  it and backs off (no active hub) until a hub at the fence answers.
   A tie never moves a node off the hub it uses.
 * The fence survives a restart: the highest epoch each pinned hub key signed is kept in the
   database (``network_hub_epochs``) and loaded before the first call (``restore``). A node that
@@ -333,7 +335,9 @@ class HubRouter:
 
     async def _scan(self, probe: Probe, now: float) -> None:
         """The periodic epoch check: move only to a hub with a higher epoch than the current one
-        (an old primary that came back unfenced is never chosen, a tie never moves the node)."""
+        (an old primary that came back unfenced is never chosen, a tie never moves the node).
+        When the current hub says ``active`` below the fence and no hub meets it, the node stops
+        calling it and backs off as with no active hub, rather than feed a split-brain primary."""
         assert self.current is not None  # noqa: S101
         views = await self._probe_all(probe)
         self._scan_at = now + SCAN_EVERY_S
@@ -348,6 +352,17 @@ class HubRouter:
             view = views[fresh[0]]
             assert view is not None  # noqa: S101
             self._use(fresh[0], view.epoch, now)
+            return
+        if mine.active:
+            # Behind the fence, and calls to it would keep succeeding: nothing else would move the
+            # node. (A hub that says standby fails its next call with a signed hub_standby.)
+            await self._flush()
+            log.warning("network hub in use is behind the epoch fence: no active hub for now")
+            self.current = None
+            self._reselect = True
+            self._reselect_at = now + self._reselect_backoff
+            self._reselect_backoff = min(self._reselect_backoff * 2, RESELECT_MAX_S)
+            raise NoActiveHub("no_active_hub")
 
     async def _try_return(self, probe: Probe, now: float) -> None:
         assert self.current is not None  # noqa: S101

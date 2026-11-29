@@ -1,4 +1,5 @@
 import contextlib
+import itertools
 import logging
 from datetime import UTC, datetime
 from pathlib import Path
@@ -66,8 +67,12 @@ def _no_retry_pause(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("ingest.consumer.RETRY_PAUSE_S", 0.0)
 
 
+_SEQ = itertools.count()
+
+
 def fields() -> dict[Any, Any]:
-    return dict(make_event("connect").to_stream_fields())
+    # A distinct event each time: identical ones are dropped as a retried send.
+    return dict(make_event("connect", offset_s=next(_SEQ) / 1000).to_stream_fields())
 
 
 def consumer(redis: FakeRedis, tmp_path: Path) -> Consumer:
@@ -675,3 +680,54 @@ class _Orig(Exception):
         super().__init__(message)
         self.sqlstate = sqlstate
         self.__cause__ = cause
+
+
+async def test_a_retried_send_is_acknowledged_and_stored_once(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """An XADD that timed out after the broker applied it is sent again: the same event under a
+    second entry id, in the same batch or a later one, is acknowledged and never stored twice."""
+    stored: list[Any] = []
+
+    async def write(_f: Any, events: list[Any], *_a: Any) -> None:
+        stored.extend(events)
+
+    monkeypatch.setattr("ingest.consumer.write_batch", write)
+    r = FakeRedis()
+    c = consumer(r, tmp_path)
+    first, other = fields(), fields()
+    await c.process("events:ssh", [(b"1-0", first), (b"1-1", first), (b"2-0", other)])
+    assert len(stored) == 2 and r.acked == [b"1-0", b"2-0", b"1-1"]
+    await c.process("events:ssh", [(b"3-0", dict(first))])
+    assert len(stored) == 2 and b"3-0" in r.acked and c.duplicates == 2
+
+
+async def test_a_failed_write_never_marks_its_events_as_seen(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    stored: list[Any] = []
+    fail = {"on": True}
+
+    async def write(_f: Any, events: list[Any], *_a: Any) -> None:
+        if fail["on"]:
+            raise DBAPIError("stmt", {}, _Orig("57P01"))
+        stored.extend(events)
+
+    monkeypatch.setattr("ingest.consumer.write_batch", write)
+    r = FakeRedis()
+    c = consumer(r, tmp_path)
+    batch = [(b"1-0", fields())]
+    with pytest.raises(DBAPIError):
+        await c.process("events:ssh", batch)
+    fail["on"] = False
+    await c.process("events:ssh", batch)
+    assert len(stored) == 1 and c.duplicates == 0
+
+
+def test_the_window_forgets_the_oldest() -> None:
+    from ingest.consumer import RecentEvents
+
+    w = RecentEvents(size=2)
+    for k in (b"a", b"b", b"a", b"c"):
+        w.add(k)
+    assert b"a" not in w and b"b" in w and b"c" in w

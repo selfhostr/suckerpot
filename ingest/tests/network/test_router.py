@@ -21,6 +21,7 @@ from ingest.network.router import (
     FLAP_WINDOW_S,
     LIMITED,
     RESELECT_LIMITED_MAX_S,
+    RESELECT_MAX_S,
     RETURN_FIRST_S,
     SCAN_EVERY_S,
     SCAN_FIRST_S,
@@ -357,6 +358,32 @@ async def test_flapping_doubles_the_wait_before_the_next_return() -> None:
     assert await router.base(probes) == STANDBY  # not yet
     clock.t += RETURN_FIRST_S
     assert await router.base(probes) == PRIMARY
+
+
+async def test_a_scan_drops_a_hub_behind_the_fence_when_no_hub_meets_it() -> None:
+    """The hub in use says active at epoch 1 while a higher epoch (2) is known and the hub that
+    holds it is down right now: the node stops calling the old primary and backs off."""
+    clock = Clock()
+    router = HubRouter((PRIMARY, STANDBY), clock=clock)
+    probes = Probes(hub=HubView(True, 1), hub2=HubView(False, 1))
+    assert await router.base(probes) == PRIMARY
+    clock.t += SCAN_FIRST_S + 1
+    assert await router.base(probes) == PRIMARY and router.epoch == 1
+    # The standby was promoted (epoch 2) and is seen once, then goes down during the next scan;
+    # the old primary was never fenced and still claims active at epoch 1.
+    probes.views.update(hub2=HubView(False, 2))
+    clock.t += SCAN_EVERY_S + 1
+    with pytest.raises(NoActiveHub):
+        await router.base(probes)
+    assert router.current is None and router.max_epoch == 2
+    calls = len(probes.calls)
+    with pytest.raises(NoActiveHub):  # within the backoff: no probe, no call to the old primary
+        await router.base(probes)
+    assert len(probes.calls) == calls
+    # The promoted standby is back: the node moves there.
+    probes.views.update(hub2=HubView(True, 2))
+    clock.t += RESELECT_MAX_S
+    assert await router.base(probes) == STANDBY
 
 
 async def test_a_probe_that_raises_only_rules_that_hub_out() -> None:

@@ -374,7 +374,7 @@ The network is an experimental preview and is off by default. Details are in [Th
 | Variable | Default | Service | Description |
 | --- | --- | --- | --- |
 | `NETWORK_ENABLED` | `false` | `ingest`, `api` | Master switch. It only unlocks joining. With `false` (the default in Compose) the worker never contacts the hub, and the Network pages explain how to allow it. An install that already has `NETWORK_ENABLED=true` in its `.env` keeps it |
-| `NETWORK_HUB_URL` | empty | `ingest`, `api` | Address of the hub, for example `https://hub.example.org`. Must be HTTPS, with no path and no credentials. An ordered, comma-separated list of 1 to 3 hubs is accepted: the primary first, then a standby hub ([When the hub is down](network.md#when-the-hub-is-down)). Set it together with `NETWORK_HUB_KEY` |
+| `NETWORK_HUB_URL` | empty | `ingest`, `api` | Address of the hub, for example `https://hub.example.org`. Must be HTTPS, with no path and no credentials. An ordered, comma-separated list of 1 to 3 hubs with distinct hosts is accepted: the primary first, then a standby hub ([When the hub is down](network.md#when-the-hub-is-down)). Set it together with `NETWORK_HUB_KEY` |
 | `NETWORK_HUB_KEY` | empty | `ingest`, `api` | The hub's public key (base64url, 32 bytes), or the comma-separated keys of every listed hub (1 to 4). The node refuses any answer that none of these keys signed |
 
 Notes:
@@ -817,7 +817,7 @@ The sweep runs every minute: a pass over the last three hours, then, until it ha
 | Variable | Default | Service | Description |
 | --- | --- | --- | --- |
 | `EGRESS_MODE` | `vpn` | `ingest` | `direct` reaches only the hub, through `hubproxy`. `vpn` uses the VPN proxy |
-| `HUBPROXY_ALLOW` | the hub host, port 443 | `hubproxy` | Comma-separated `host:443` pairs, at most two. Direct mode only |
+| `HUBPROXY_ALLOW` | the hub host, port 443 | `hubproxy` | Comma-separated `host:443` pairs: the hub hosts, plus the feed hosts when the feed is on. At most six distinct hosts (a repeated host counts once). Direct mode only. `just set NETWORK_HUB_URL=...` and `just set NETWORK_FEED_ENABLED=...` rebuild it |
 | `NETWORK_CONSENT` | empty | `ingest` | Consent record `v2:<list>:<UTC day>`, written by the installer (participant mode, or a yes or `--join-network` in full mode) or `participant.sh join`. `ingest` joins from it once, and never again after a leave. `ingest` ignores a record older than 7 days. `just set NETWORK_CONSENT=` clears it; `just set` refuses any non-empty value. `ingest` does not join on a version it does not know (`consent_outdated`) |
 | `NETWORK_PSEUDONYM` | random | `ingest` | Optional pseudonym |
 | `NETWORK_COUNTRY`, `NETWORK_SHOW_COUNTRY` | empty, `false` | `ingest` | Optional two-letter country, shown only if you opt in and enough nodes share it |
@@ -834,7 +834,7 @@ The sweep runs every minute: a pass over the last three hours, then, until it ha
 
 | Variable | Default | Service | Description |
 | --- | --- | --- | --- |
-| `NETWORK_FEED_URL` | the shipped default | `ingest`, `api` | Base address of the feed, for example `https://feeds.example.org/v1`. HTTPS only, no query string, no credentials. A comma-separated list of 1 to 3 feed sites (primary first, then a standby hub's) is accepted; the node uses the first one that serves a valid copy. The API shows the first as the copy address. Leave it out to use the address shipped with the release; set it by hand in `.env` to override (then set the key too). |
+| `NETWORK_FEED_URL` | the shipped default | `ingest`, `api` | Base address of the feed, for example `https://feeds.example.org/v1`. HTTPS only, no query string, no credentials. A comma-separated list of 1 to 3 feed sites (primary first, then a standby hub's) is accepted; the node reads every site and keeps the valid copy with the highest serial (the first listed on a tie). Trap packs are taken the same way, by the highest `seq`. The API shows the first as the copy address. Leave it out to use the address shipped with the release; set it by hand in `.env` to override (then set the key too). |
 | `NETWORK_FEED_KEY` | the shipped default | `ingest` | The feed's minisign public key, starting with `RW`, or the comma-separated keys of every listed feed site (1 to 4). This is not the hub key. Leave it out to use the key shipped with the release; set it by hand in `.env` to override. |
 | `NETWORK_FEED_INTERVAL_S` | `3600` | `ingest` | Seconds between fetches, from 900 to 86400 |
 | `NETWORK_FEED_LISTS` | `inbound,outbound,outbound-domains` | `ingest` | Lists to store. Choose from `inbound`, `inbound-high`, `outbound`, `outbound-high` and `outbound-domains`. The high lists are subsets, and each stored row carries its tier. |

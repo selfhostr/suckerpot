@@ -7,6 +7,7 @@ The hub relays ``traps.json`` and its minisign signature, unchanged, to the feed
   participant direct mode (it already allows the feed host, so nothing changes there). HTTPS,
   ``GET``, no redirect, no query, ``User-Agent: spn-feed/1``, 1 MiB cap, 120 s deadline;
 * every 30 minutes with up to 5 minutes of jitter, at once at start, with a conditional ``GET``;
+  with several feed sites (M40) every site is read and the highest verified ``seq`` wins;
 * verified with the pack public key (``TRAP_PACK_KEY``, shipped in the release's network
   defaults); a forged signature, another key, a signed seq that is not the file's, or a lower
   ``seq`` than the last accepted one (``trap_state``) is refused and changes nothing;
@@ -477,30 +478,56 @@ class TrapPackWorker(FeatureWorker):
         await store.save(state)
 
     async def _cycle(self, store: TrapStore, old: TrapState | None, now: datetime) -> None:
-        """Try the feed sites in order (M40); the first that serves a verified bundle wins."""
+        sites = self.trap.base_urls
+        if len(sites) == 1:
+            await self._site(store, old, now, sites[0])
+            return
+        # M40: several sites. Read and verify every site's bundle, then take the highest seq (the
+        # first listed on a tie), as the blocklist feed does with its index serial. A reachable
+        # but frozen site (a fenced old primary still serving its last bundle) never hides a newer
+        # bundle relayed by the other one, and a rollback is refused on every site.
+        public = minisign.parse_public_key(self.trap.key)
+        same_key = old is not None and old.key_id == public.key_id_hex
+        last = old.seq if old is not None and same_key else None
+        best: tuple[int, bytes, str] | None = None
         first: Exception | None = None
-        for base in self.trap.base_urls:
+        for base in sites:
+            client = self._client_for(base)
             try:
-                await self._site(store, old, now, base)
-                return
+                resp = await client.get(REMOTE_FILE, max_bytes=tb.MAX_BYTES)
+                sig = await client.get_text(REMOTE_SIG, max_bytes=MAX_SIG)
+                seq = tb.verify_bundle(resp.body, sig, public, last_seq=last)
             except EgressClosed:
-                raise
-            except (TrapFailure, FeedHttpError, FeedTooLarge, FeedUnavailable, FeedError) as exc:
-                first = first or exc
-        if first is not None:
+                raise  # the same gate for every site
+            except (FeedHttpError, FeedTooLarge, FeedUnavailable, FeedError) as exc:
+                first = first or exc  # the primary's reason is the one shown
+                continue
+            if best is None or seq > best[0]:
+                best = (seq, resp.body, sig)
+        if best is None:
+            assert first is not None  # noqa: S101
             raise first
+        _, body, sig = best
+        # No ETag is kept: it belongs to one site, and several sites are always read in full.
+        await self._take(store, old, now, public, body, sig, None)
+
+    def _client_for(self, base: str) -> FeedClient:
+        feed = FeedSettings(url=base, key=self.trap.key)
+        return FeedClient(feed, gate=self._gate, client=self._client, scoped=True)
+
+    def _have(self) -> bool:
+        return (self.trap.directory / ACTIVE).exists() and (
+            self.trap.directory / ACTIVE_SIG
+        ).exists()
 
     async def _site(
         self, store: TrapStore, old: TrapState | None, now: datetime, base: str
     ) -> None:
+        """One site: a conditional GET first."""
         public = minisign.parse_public_key(self.trap.key)
-        feed = FeedSettings(url=base, key=self.trap.key)
-        client = FeedClient(feed, gate=self._gate, client=self._client, scoped=True)
+        client = self._client_for(base)
         same_key = old is not None and old.key_id == public.key_id_hex
-        have = (self.trap.directory / ACTIVE).exists() and (
-            self.trap.directory / ACTIVE_SIG
-        ).exists()
-        etag = old.etag if old is not None and same_key and have else None
+        etag = old.etag if old is not None and same_key and self._have() else None
         resp = await client.get(REMOTE_FILE, max_bytes=tb.MAX_BYTES, etag=etag)
         if resp.status == 304 and old is not None:
             old.last_check_at = old.last_ok_at = now
@@ -509,24 +536,38 @@ class TrapPackWorker(FeatureWorker):
             self.last_ok_at = now
             return
         sig = await client.get_text(REMOTE_SIG, max_bytes=MAX_SIG)
-        if old is not None and same_key and old.sha256 == hashlib.sha256(resp.body).hexdigest():
+        await self._take(store, old, now, public, resp.body, sig, resp.etag)
+
+    async def _take(
+        self,
+        store: TrapStore,
+        old: TrapState | None,
+        now: datetime,
+        public: minisign.PublicKey,
+        body: bytes,
+        sig: str,
+        etag: str | None,
+    ) -> None:
+        """Record a successful check when the bundle is the one in place, else accept it."""
+        same_key = old is not None and old.key_id == public.key_id_hex
+        if old is not None and same_key and old.sha256 == hashlib.sha256(body).hexdigest():
             # The same bundle again (no etag support upstream): just a successful check.
-            tb.verify_bundle(resp.body, sig, public, last_seq=old.seq)
-            if have:
+            tb.verify_bundle(body, sig, public, last_seq=old.seq)
+            if self._have():
                 old.last_check_at = old.last_ok_at = now
-                old.error_code, old.etag = None, clean_etag(resp.etag)
+                old.error_code, old.etag = None, clean_etag(etag)
                 await store.save(old)
                 self.last_ok_at = now
                 return
         state = await accept(
             store,
             self.trap.directory,
-            resp.body,
+            body,
             sig,
             public,
             source="remote",
             now=now,
-            etag=resp.etag,
+            etag=etag,
         )
         self.seq, self.last_ok_at = state.seq, state.last_ok_at
 

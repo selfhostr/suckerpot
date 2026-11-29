@@ -331,6 +331,13 @@ def test_check_participant_ignores_a_full_install(pscripts: Path) -> None:
     assert _check(pscripts, COMPOSE_PROFILES="egress,dashboard").returncode == 0
 
 
+def test_check_participant_accepts_six_hosts_and_counts_a_repeat_once(pscripts: Path) -> None:
+    six = [f"{c}.example.org:443" for c in "abcdef"]
+    allow = ",".join([*six, six[0]])
+    result = _check(pscripts, **{**PARTICIPANT_DIRECT, "HUBPROXY_ALLOW": allow})
+    assert result.returncode == 0, result.stderr
+
+
 @pytest.mark.parametrize(
     ("change", "message"),
     [
@@ -351,11 +358,10 @@ def test_check_participant_ignores_a_full_install(pscripts: Path) -> None:
         ({"HUBPROXY_ALLOW": "Hub.Example.org:443"}, "malformed"),
         (
             {
-                # M40: four is the hub and feed hosts of a primary and a standby hub.
-                "HUBPROXY_ALLOW": "a.example.org:443,b.example.org:443,c.example.org:443,"
-                "d.example.org:443,e.example.org:443"
+                # Six: up to three hub hosts and three feed hosts.
+                "HUBPROXY_ALLOW": ",".join(f"{c}.example.org:443" for c in "abcdefg")
             },
-            "more than 4",
+            "more than 6",
         ),
         ({"EGRESS_PROXY_PASSWORD": "short"}, "EGRESS_PROXY_PASSWORD"),
         ({"NETWORK_VERIFIER": "true"}, "needs a VPN"),

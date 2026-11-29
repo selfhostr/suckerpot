@@ -7,8 +7,9 @@ import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 
-# The hub and feed hosts of a primary and a standby hub (M40).
-MAX_ALLOW = 4
+# The hub hosts and the feed hosts: up to 3 of each (netproto MAX_URLS: primary, standby, spare).
+# Kept in step with HUBPROXY_MAX_ALLOW in scripts/lib/env.sh and scripts/check-participant.sh.
+MAX_ALLOW = 6
 MIN_PASSWORD_LEN = 16
 HTTPS_PORT = 443
 
@@ -75,9 +76,13 @@ def parse_allow(value: str) -> tuple[str, ...]:
     entries = [item for item in (part.strip() for part in value.split(",")) if item]
     if not entries:
         raise ConfigError("HUBPROXY_ALLOW is empty")
-    if len(entries) > MAX_ALLOW:
-        raise ConfigError(f"HUBPROXY_ALLOW has more than {MAX_ALLOW} entries")
-    return tuple(dict.fromkeys(parse_allow_entry(item) for item in entries))
+    if len(entries) > 4 * MAX_ALLOW:
+        raise ConfigError("HUBPROXY_ALLOW has too many entries")
+    # Identical hosts (a hub and its feed on one name) count once.
+    allow = tuple(dict.fromkeys(parse_allow_entry(item) for item in entries))
+    if len(allow) > MAX_ALLOW:
+        raise ConfigError(f"HUBPROXY_ALLOW has more than {MAX_ALLOW} hosts")
+    return allow
 
 
 @dataclass(frozen=True)

@@ -31,7 +31,9 @@ class FakeStreams:
         for _ in range(n):
             lst = self.entries.setdefault(stream, [])
             mid = f"{ms if ms is not None else len(lst) + 1}-{len(lst)}"
-            fields = dict(make_event("connect", sensor=sensor).to_stream_fields())
+            # Distinct events: identical ones are dropped as a retried send.
+            offset = sum(len(v) for v in self.entries.values()) / 1000
+            fields = dict(make_event("connect", sensor=sensor, offset_s=offset).to_stream_fields())
             lst.append((mid, fields))
 
     async def xgroup_create(self, stream: str, group: str, id: str, mkstream: bool) -> None:

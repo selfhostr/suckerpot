@@ -455,7 +455,7 @@ The full threat model is in the [M32 design](dev/design/m32.md). The summary:
 | # | Invariant | Where it is enforced |
 | --- | --- | --- |
 | I1' | No container has a route to the internet except `vpn` (profile `egress`) or `hubproxy` (profile `direct`), never both. `sp-ingress` and `sp-dashboard` stay inbound only. | Compose and guardrails |
-| I7 | `hubproxy` opens TCP connections only to names in `HUBPROXY_ALLOW` (at most two, port 443, public DNS names that resolve to global addresses), and only after a `CONNECT` from an authenticated client. | `hubproxy` code, tests, guardrails |
+| I7 | `hubproxy` opens TCP connections only to names in `HUBPROXY_ALLOW` (at most six distinct names, port 443, public DNS names that resolve to global addresses), and only after a `CONNECT` from an authenticated client. | `hubproxy` code, tests, guardrails |
 | N16 | In direct mode every egress worker except the network and feed workers sees a closed gate. The collector and analyzer never run. | Gate and compose profiles |
 | N17 | A node reveals a link early only if its consent lists `verify_reveals`, only for hashes the hub lists, and only after the identity guard. | Network worker |
 | N18 | A node fetches for the network only with `NETWORK_VERIFIER=true`, a VPN, the collector on, and within its daily caps. Fetches never recurse. | Worker and collector |

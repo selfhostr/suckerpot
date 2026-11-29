@@ -68,7 +68,9 @@ async def test_process_acks_bad_and_does_not_ack_on_db_failure(monkeypatch: Any)
     monkeypatch.setattr("ingest.consumer.write_batch", failing_write)
     redis.acked.clear()
     with pytest.raises(OSError):
-        await c.process("events:ssh", [(b"3-0", good_fields)])
+        await c.process(
+            "events:ssh", [(b"3-0", Event.to_stream_fields(make_event("connect", offset_s=1)))]
+        )
     assert redis.acked == []
 
 

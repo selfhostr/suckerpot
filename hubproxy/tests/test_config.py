@@ -17,6 +17,12 @@ def test_valid_allow_lists() -> None:
     # M40: the hub and feed hosts of a primary and a standby hub.
     four = "hub.example.org,feeds.example.org,hub2.example.net,feeds2.example.net"
     assert len(parse_allow(four)) == 4
+    # Three hubs and three feed sites (MAX_URLS each) fit.
+    six = ",".join(f"{k}{i}.example.org" for k in ("hub", "feeds") for i in range(3))
+    assert len(parse_allow(six)) == 6
+    # Identical hosts count once: a hub and its feed on the same name.
+    seven = six + ",hub0.example.org:443"
+    assert len(parse_allow(seven)) == 6
 
 
 @pytest.mark.parametrize(
@@ -24,7 +30,7 @@ def test_valid_allow_lists() -> None:
     [
         "",
         " , ",
-        "a.example.org,b.example.org,c.example.org,d.example.org,e.example.org",
+        ",".join(f"{c}.example.org" for c in "abcdefg"),
         "suckerpot-hub.selfhostr.io:80",
         "suckerpot-hub.selfhostr.io:8443",
         "203.0.113.5",

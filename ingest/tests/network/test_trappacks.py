@@ -482,3 +482,77 @@ async def test_gate_holds_every_cve_without_a_record_but_with_a_bundle(tmp_path:
     assert await gate.gated_tags(date(2026, 11, 21)) == frozenset()
     tp.write_active(tmp_path, b"{}", "sig")
     assert await gate.gated_tags(date(2026, 11, 21)) is None
+
+
+# -- several feed sites (M40) --------------------------------------------------------------------
+
+STANDBY = "https://feeds.example.net/v1"
+
+
+def make_two(primary: Site, standby: Site, store: Store, d: Path) -> TrapPackWorker:
+    sites = {"feeds.example.org": primary, "feeds.example.net": standby}
+    settings = TrapSettings(key=SECRET.public.encoded, feed_url=FEED, directory=d,
+                            feed_urls=(FEED, STANDBY))  # fmt: skip
+    http = httpx.AsyncClient(transport=httpx.MockTransport(lambda r: sites[r.url.host].handler(r)))
+    return TrapPackWorker(
+        FeatureSettings(),
+        settings,
+        store,
+        gate=FakeGate(),  # type: ignore[arg-type]
+        client=http,
+        clock=lambda: NOW,
+        jitter=lambda: 0.0,
+    )
+
+
+async def test_a_frozen_primary_never_hides_the_standby_newer_bundle(tmp_path: Path) -> None:
+    primary, standby, store = Site(), Site(), Store()
+    w = make_two(primary, standby, store, tmp_path)
+    await w.run_once()
+    assert w.state == "ok" and store.st is not None and store.st.seq == 5
+    # The primary is fenced and keeps serving its last bundle; the standby relays a newer one.
+    standby.publish(6, [pack(version=2)])
+    await w.run_once()
+    assert w.state == "ok" and store.st.seq == 6
+    assert files(tmp_path) == (standby.data, standby.sig)
+    # Several sites are always read in full: no conditional GET, no ETag kept.
+    assert all("if-none-match" not in r.headers for r in primary.requests + standby.requests)
+    assert store.st.etag is None
+    # The primary still on seq 5 is a refused rollback there, but the check succeeds.
+    await w.run_once()
+    assert w.state == "ok" and store.st.seq == 6 and store.st.error_code is None
+
+
+async def test_the_highest_seq_wins_and_the_first_site_on_a_tie(tmp_path: Path) -> None:
+    primary, standby, store = Site(), Site(), Store()
+    primary.publish(8, [pack(version=3)])
+    standby.publish(7, [pack(version=2)])
+    w = make_two(primary, standby, store, tmp_path)
+    await w.run_once()
+    assert store.st is not None and store.st.seq == 8
+    assert files(tmp_path) == (primary.data, primary.sig)
+    before = (tmp_path / tp.ACTIVE).stat().st_mtime_ns
+    standby.publish(8, [pack(version=3)])  # the same bundle on both: only a successful check
+    await w.run_once()
+    assert w.state == "ok" and (tmp_path / tp.ACTIVE).stat().st_mtime_ns == before
+
+
+async def test_a_down_or_forged_site_is_skipped_and_all_down_reports_the_primary(
+    tmp_path: Path,
+) -> None:
+    primary, standby, store = Site(), Site(), Store()
+    primary.status = 503
+    standby.publish(6, sig=tb.sign_bundle(bundle(6), SECRET))
+    w = make_two(primary, standby, store, tmp_path)
+    await w.run_once()
+    assert w.state == "ok" and store.st is not None and store.st.seq == 6
+    # A forged bundle on the standby is never taken over a valid one on the primary.
+    primary.status = None
+    primary.publish(7, [pack(version=2)])
+    standby.publish(9, [pack(version=4)], signer=OTHER)
+    await w.run_once()
+    assert w.state == "ok" and store.st.seq == 7
+    standby.status = 503
+    primary.status = 502
+    await w.run_once()
+    assert w.reason == "http_502" and store.st.seq == 7
