@@ -25,6 +25,7 @@ A rollback replaces the database with the dump. Everything written after that du
 | `just update --no-backup` | Update without a database dump. Asks you to type `no backup`. Not recommended. |
 | `just update --skip-verify` | Do not check the image signatures. Not recommended. |
 | `just update --force` | Start an update even though the last one did not finish. See [the unfinished-update lock](#the-unfinished-update-lock). |
+| `just update --images [vX.Y.Z]` | Switch a node installed from source to the signed release images, as part of the update. See [From source to the release images](#from-source-to-the-release-images). |
 | `just rollback` | Go back to the state of the last update. Asks you to type `rollback`. |
 | `just version` | Show the checkout version, the install mode, the image version and the version that is running. |
 
@@ -61,6 +62,21 @@ If you are already on the target, it says `Already on vX.Y.Z. Nothing to update.
 | `source`, on a tag | The newest `v*.*.*` tag. | The images are rebuilt from the checkout. |
 
 Installs made before the install modes existed count as `source`. An update keeps them on source, unless you change the mode in `.env` yourself.
+
+### From source to the release images
+
+A node installed from source keeps `SUCKERPOT_INSTALL_MODE=source`: every update rebuilds the images on the machine, and `split.sh export` passes the same mode to a sensors host. To run the signed release images instead, update with `--images`:
+
+```bash
+just update --images            # the newest release
+just update --images v0.16.2    # or a given one
+```
+
+The update then runs as an images-mode update to that release: it checks the signed release manifest, takes the dump, checks out the release (or keeps a branch that already holds it), verifies the image signatures and pulls the verified digests. At step 6 it writes three lines to `.env`: `SUCKERPOT_INSTALL_MODE=images`, `SUCKERPOT_IMAGE_PREFIX` (when unset, `ghcr.io/selfhostr/suckerpot`) and `SUCKERPOT_VERSION`. It also switches when the node already runs that release from source. The images built locally before stay on disk until you remove them (`docker image ls 'local/*'`).
+
+The state file records the switch. `just rollback` then goes back to the source build: it puts `SUCKERPOT_INSTALL_MODE=source` and the two other lines back as they were, and rebuilds. On a node already in images mode, `--images` changes nothing. `--auto` refuses it: the automatic updater never changes the install mode. Automatic updates need images mode, so turn them on after the switch.
+
+On a split node, switch the core first, then export again (`split.sh export` carries the new mode, the image prefix and the version). A core in source mode says so when it exports.
 
 ### Health is judged against the node before the update
 
@@ -251,6 +267,9 @@ The `ALTER` is one transaction: if it fails (for example `lock timeout`, when a 
   "from_ref": "9f2c1ab3e4d5...",
   "from_branch": "",
   "mode": "images",
+  "switched_to_images": "0",
+  "image_prefix_before": "",
+  "version_before": "",
   "dump": "suckerpot-preupdate-20261102T031500Z.dump",
   "alembic_before": "3f1a9c0d2b7e",
   "target": "v0.9.0",
@@ -262,7 +281,7 @@ The `ALTER` is one transaction: if it fails (for example `lock timeout`, when a 
 }
 ```
 
-It is a record for `just rollback`. It has no password and no secret. Step 9 changes `"completed": false` to `"completed": true`.
+It is a record for `just rollback`. It has no password and no secret. `mode` is the install mode before the update; `switched_to_images` is `1` after `just update --images` on a source install, with the image prefix and version `.env` had before (empty when unset). Step 9 changes `"completed": false` to `"completed": true`.
 
 ## The unfinished-update lock
 
@@ -313,7 +332,7 @@ When the schema did not move, the database line reads `database: KEPT as it is, 
 | Step | Action |
 | --- | --- |
 | `[1/4]` | Checks out the previous code, on its branch when it had one. |
-| `[2/4]` | Restores the previous version in `.env`. In images mode it verifies the old images and pulls them by digest. In source mode it rebuilds. |
+| `[2/4]` | Restores the previous version in `.env`. In images mode it verifies the old images and pulls them by digest. In source mode it rebuilds. After an update with `--images`, it first puts the source mode and the image settings of `.env` back. |
 | `[3/4]` | Restores the database from the dump, only when the schema moved (or with `--restore-db`). `scripts/restore-db.sh` asks its own confirmation. |
 | `[4/4]` | Starts the stack and waits until every service is healthy. |
 
@@ -321,7 +340,7 @@ When the schema did not move, the database line reads `database: KEPT as it is, 
 
 - When the database is restored, every row written to it after the dump is gone. That includes events, sessions, indicators, reports, alerts, accounts and settings changed after the dump.
 - Only the database is restored. The other volumes, such as the sensor data, are not touched.
-- `.env` is not rolled back. Settings that the update added stay in it. Only `SUCKERPOT_VERSION` changes, in images mode.
+- `.env` is not rolled back. Settings that the update added stay in it. Only `SUCKERPOT_VERSION` changes, in images mode, and the three image settings after an update with `--images`.
 - The dump is restored into a side database first and swapped in only when that worked, so a failed restore leaves the current database as it was. It needs room for a second copy of the database. See [Deployment](deployment.md#data-volumes-and-backups).
 
 ### The stream buffer on update and rollback
