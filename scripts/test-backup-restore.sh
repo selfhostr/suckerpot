@@ -14,7 +14,9 @@
 #   5. negative case: a truncated copy of the dump must make restore-db.sh fail while the live
 #      database keeps its rows and ingest and api keep running;
 #   6. a dump made with an older TimescaleDB version (one the image still ships) is restored and
-#      ends at the image's version; a dump of a version the image does not ship is refused.
+#      ends at the image's version; a dump of a version the image does not ship is refused;
+#   7. fresh host: the first dump is restored into a new, empty database volume where no migration
+#      ran and the restricted roles do not exist yet.
 # The project is always torn down at the end.
 #
 # SAFETY: it refuses to run unless COMPOSE_PROJECT_NAME is set, is not "suckerpot", does not start
@@ -81,7 +83,9 @@ cleanup() {
     dc ps -a >&2 || true
     dc logs --no-color --tail=40 db migrate ingest api >&2 || true
   fi
-  dc down -v --remove-orphans > /dev/null 2>&1 || true
+  # --profile backup: the restores start the backup service (a profile service in the test overlay),
+  # which a plain `down` leaves running, with the backups volume it holds.
+  dc --profile backup down -v --remove-orphans > /dev/null 2>&1 || true
   rm -rf "$tmp"
   exit "$rc"
 }
@@ -171,6 +175,8 @@ dump=$(in_backups sh -c 'ls -1t /b/suckerpot-*.dump | head -n 1')
 dump=${dump##*/}
 [[ $dump =~ ^suckerpot-[0-9]{8}T[0-9]{6}Z\.dump$ ]] || die "the backup service wrote no dump (found '$dump')"
 pass "dump $dump"
+# Kept on the host for the fresh-host case at the end (the data changes in between).
+in_backups cat "/b/$dump" > "$tmp/first.dump"
 
 echo "== change the data"
 dbq "$db" -c "DELETE FROM events WHERE ts < now() - interval '2 days'" -c "DELETE FROM sessions WHERE session_id = 'br-s1'" \
@@ -309,6 +315,27 @@ check_eq "the live database is intact" "$before" "$(dbq "$db" -c "SELECT count(*
 check_eq "no side database is left" 0 "$(dbq postgres -c "SELECT count(*) FROM pg_database WHERE datname = '${db}_restore'")"
 dbq postgres -c "DROP DATABASE \"$olddb\" WITH (FORCE)" > /dev/null
 
+echo "== fresh host: restore into an empty database volume"
+# A new machine: the data volume is empty, only db runs, no migration ran, so the restricted roles
+# that the dump's row security policies name do not exist.
+dc down --remove-orphans > /dev/null 2>&1
+ctr volume rm "test-${project}_db-data" > /dev/null
+dc up -d --wait db
+check_eq "the fresh database has none of the restricted roles" 0 "$(dbq postgres -c "SELECT count(*) FROM pg_roles WHERE rolname IN ('$ingest_user', '$api_user', '$collector_user')")"
+bash scripts/restore-db.sh --yes "$tmp/first.dump" | tee "$tmp/fresh.log"
+grep -q "creating the missing database role $api_user" "$tmp/fresh.log" || die "the restore did not create the missing roles first"
+check_eq "row counts equal the dumped state on the fresh host" "$dumped" "$(fingerprint)"
+roleq "$ingest_user" "$POSTGRES_INGEST_PASSWORD" "SELECT count(*) FROM events" > /dev/null || die "ingest role cannot read events on the fresh host"
+roleq "$api_user" "$POSTGRES_API_PASSWORD" "SELECT count(*) FROM sessions" > /dev/null || die "api role cannot read sessions on the fresh host"
+roleq "$collector_user" "$POSTGRES_COLLECTOR_PASSWORD" "SELECT count(*) FROM fetch_targets" > /dev/null || die "collector role cannot read fetch_targets on the fresh host"
+pass "the ingest, api and collector roles log in on the fresh host"
+expect_denied "fresh host: api role DELETE FROM sessions" "$api_user" "$POSTGRES_API_PASSWORD" "DELETE FROM sessions WHERE false"
+npol=$(dbq "$db" -c "SELECT count(*) FROM pg_policies WHERE '$api_user' = ANY (roles)")
+[ "$npol" -ge 1 ] || die "the api role has no row security policy after the fresh-host restore"
+pass "the api role's row security policies are back ($npol)"
+healthy ingest
+healthy api
+
 # Guard against a silently shrinking test: every check above must have run.
-[ "$checks" -ge 27 ] || die "only $checks checks ran, expected at least 27"
+[ "$checks" -ge 32 ] || die "only $checks checks ran, expected at least 32"
 echo "test-backup-restore: all $checks checks passed"

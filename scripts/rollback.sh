@@ -65,6 +65,14 @@ at=$(state_get "$STATE" at)
 
 [[ $from_ref =~ ^[0-9a-f]{7,64}$ ]] || die "the state file has no valid commit"
 case $mode in images | source) ;; *) die "the state file has a bad install mode" ;; esac
+# update.sh --images: the update switched this source install to the release images.
+switched=$(state_get "$STATE" switched_to_images)
+prefix_before=$(state_get "$STATE" image_prefix_before)
+version_before=$(state_get "$STATE" version_before)
+[ "$switched" = 1 ] || switched=0
+[ -z "$prefix_before" ] || [[ $prefix_before =~ ^[A-Za-z0-9._/-]+$ ]] || die "the state file has a bad image prefix"
+[ -z "$version_before" ] || [[ $version_before =~ ^[A-Za-z0-9._-]+$ ]] || die "the state file has a bad version"
+[ "$switched" = 0 ] || [ "$mode" = source ] || die "the state file records a switch to images, but not from a source install"
 alembic_before=$(state_get "$STATE" alembic_before)
 # The state file is only trusted for a plain revision id: anything else counts as "unknown".
 [[ $alembic_before =~ ^[A-Za-z0-9_]{1,64}$ ]] || alembic_before=""
@@ -124,6 +132,7 @@ fi
 echo "Rollback of the update made at $at:"
 echo "  code:     back to $from_version (commit ${from_ref:0:9})"
 echo "  images:   $mode mode, then $([ "$mode" = images ] && echo 'pull' || echo 'build')"
+[ "$switched" = 0 ] || echo "  mode:     back from the release images to the source build (the update switched it)"
 if [ "$restore_db" = 1 ]; then
   echo "  database: REPLACED by the dump $dump ($db_reason)"
   echo
@@ -150,6 +159,22 @@ fi
 fix_tracked_modes
 
 echo "[2/4] Restoring the images"
+# The update switched a source install to the release images (update.sh --images): back to the
+# source build, with the image settings of .env as they were before it.
+if [ "$switched" = 1 ]; then
+  env_set_line .env SUCKERPOT_INSTALL_MODE source
+  for pair in "SUCKERPOT_IMAGE_PREFIX=$prefix_before" "SUCKERPOT_VERSION=$version_before"; do
+    if [ -n "${pair#*=}" ]; then
+      env_set_line .env "${pair%%=*}" "${pair#*=}"
+    else
+      env_drop_lines .env "${pair%%=*}" > /dev/null
+    fi
+  done
+  env_drop_loaded
+  SUCKERPOT_VOLUME_PREFIX=$(env_get SUCKERPOT_VOLUME_PREFIX)
+  export SUCKERPOT_VOLUME_PREFIX
+  echo "      .env: back to SUCKERPOT_INSTALL_MODE=source"
+fi
 if [ "$mode" = images ]; then
   env_set_line .env SUCKERPOT_VERSION "$from_version"
   env_drop_loaded

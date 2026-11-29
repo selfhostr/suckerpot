@@ -2,7 +2,15 @@
 # Safe update of an installed SuckerPot: backup first, then new code, new images, restart, health
 # check. Called by `just update [vX.Y.Z]`. See docs/dev/design/m28.md section 6.
 #
-#   scripts/update.sh [--yes] [--no-backup] [--skip-verify] [--force] [--resume] [--auto] [vX.Y.Z]
+#   scripts/update.sh [--yes] [--no-backup] [--skip-verify] [--force] [--resume] [--auto] [--images] [vX.Y.Z]
+#
+# --images switches a node installed from source (SUCKERPOT_INSTALL_MODE=source) to the signed
+# release images, as part of an update to a release (the newest tag, or vX.Y.Z): the release
+# manifest and the image signatures are checked as in any images-mode update, then .env gets
+# SUCKERPOT_INSTALL_MODE=images, SUCKERPOT_IMAGE_PREFIX (when unset: ghcr.io/selfhostr/suckerpot)
+# and SUCKERPOT_VERSION. The state file remembers the switch: `just rollback` goes back to the
+# source build and puts the three settings back as they were. On a node already in images mode
+# the flag changes nothing.
 #
 # --resume finishes an update that was cut off (a dropped SSH session on a slow host): it runs
 # the same update again, to the version it was going to, even when .env already names it (the
@@ -50,6 +58,7 @@ skip_verify=0
 force=0
 resume=0
 auto=0
+to_images=0
 target=""
 target_commit=""
 expect_file=""
@@ -61,9 +70,10 @@ while [ $# -gt 0 ]; do
     --force) force=1 ;;
     --resume) force=1; resume=1 ;;
     --auto) auto=1; assume_yes=1 ;;
+    --images) to_images=1 ;;
     -h | --help) sed -n '2,/^set -euo/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; exit 0 ;;
     v[0-9]*) target=$1 ;;
-    *) echo "update: unknown argument: $1 (usage: update.sh [--yes] [--no-backup] [--skip-verify] [--force] [--resume] [--auto] [vX.Y.Z])" >&2; exit 2 ;;
+    *) echo "update: unknown argument: $1 (usage: update.sh [--yes] [--no-backup] [--skip-verify] [--force] [--resume] [--auto] [--images] [vX.Y.Z])" >&2; exit 2 ;;
   esac
   shift
 done
@@ -72,8 +82,8 @@ if [ -n "$target" ] && ! [[ $target =~ ^v[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$ ]];
   exit 2
 fi
 
-if [ "$auto" = 1 ] && { [ "$no_backup" = 1 ] || [ "$skip_verify" = 1 ] || [ "$force" = 1 ]; }; then
-  echo "update: --auto cannot be combined with --no-backup, --skip-verify or --force" >&2
+if [ "$auto" = 1 ] && { [ "$no_backup" = 1 ] || [ "$skip_verify" = 1 ] || [ "$force" = 1 ] || [ "$to_images" = 1 ]; }; then
+  echo "update: --auto cannot be combined with --no-backup, --skip-verify, --force or --images" >&2
   exit 2
 fi
 
@@ -145,6 +155,24 @@ env_drop_loaded
 
 mode=$(env_get SUCKERPOT_INSTALL_MODE source)
 case $mode in images | source) ;; *) die "SUCKERPOT_INSTALL_MODE must be images or source" ;; esac
+# --images on a source install: from here on the update runs as an images-mode update. from_mode
+# is what the node was, for the state file (a rollback goes back to it) and for the version shown.
+from_mode=$mode
+switch_images=0
+if [ "$to_images" = 1 ]; then
+  if [ "$mode" = images ]; then
+    echo "update: --images: this node already runs the release images (SUCKERPOT_INSTALL_MODE=images)"
+  else
+    switch_images=1
+    mode=images
+    image_prefix=$(env_get SUCKERPOT_IMAGE_PREFIX ghcr.io/selfhostr/suckerpot)
+    [[ $image_prefix =~ ^ghcr\.io/[a-z0-9][a-z0-9._-]*/[a-z0-9][a-z0-9._-]*$ ]] \
+      || die "SUCKERPOT_IMAGE_PREFIX in .env must look like ghcr.io/<owner>/<name> to switch to the release images"
+    # The two settings as they were, for a rollback (unset is recorded as empty).
+    prefix_before=$(env_get SUCKERPOT_IMAGE_PREFIX)
+    version_before=$(env_get SUCKERPOT_VERSION)
+  fi
+fi
 stack_mode=$(env_get SUCKERPOT_STACK_MODE full)
 case $stack_mode in full | participant) ;; *) die "SUCKERPOT_STACK_MODE must be full or participant" ;; esac
 # Split node (M39): a sensors host has no database, backup service or dashboard.
@@ -238,7 +266,7 @@ else
   [ -n "$from_ref" ] || die "this folder is not a git checkout"
   from_branch=$(git symbolic-ref --short -q HEAD 2> /dev/null || true)
   from_version=$(git describe --tags --always 2> /dev/null || echo unknown)
-  if [ "$mode" = images ]; then
+  if [ "$from_mode" = images ]; then
     from_version=$(env_get SUCKERPOT_VERSION "$from_version")
   fi
 
@@ -285,11 +313,11 @@ if [ -n "$target" ] && [ "$bundle" = 0 ]; then
   target_commit=$(git rev-parse "refs/tags/$target^{commit}")
   if [ "$mode" = images ] && [ -n "$from_branch" ] && git merge-base --is-ancestor "$target_commit" "$from_ref" 2> /dev/null; then
     keep_code=1
-    if [ "$resume" = 0 ] && [ "$(env_get SUCKERPOT_VERSION)" = "$target" ] && images_on "$target"; then
+    if [ "$resume" = 0 ] && [ "$switch_images" = 0 ] && [ "$(env_get SUCKERPOT_VERSION)" = "$target" ] && images_on "$target"; then
       echo "Already on $target (the images; this checkout is the branch $from_branch). Nothing to update."
       exit 0
     fi
-  elif [ "$resume" = 0 ] && [ "$target" = "$from_version" ] && [ "$(git rev-parse "$target^{commit}")" = "$from_ref" ] && images_on "$target"; then
+  elif [ "$resume" = 0 ] && [ "$switch_images" = 0 ] && [ "$target" = "$from_version" ] && [ "$(git rev-parse "$target^{commit}")" = "$from_ref" ] && images_on "$target"; then
     echo "Already on $target. Nothing to update."
     exit 0
   fi
@@ -326,6 +354,7 @@ if [ -n "$target" ] && [ "$mode" = images ]; then
 fi
 
 echo "      current: $from_version"
+[ "$switch_images" = 0 ] || echo "      switching from the source build to the signed release images ($image_prefix)"
 if [ "$pull_branch" = 1 ]; then
   echo "      target:  newest commit of branch $from_branch (git pull --ff-only)"
 else
@@ -410,7 +439,10 @@ cat > "$tmp" << EOF
   "from_version": "$(clean "$from_version")",
   "from_ref": "$(clean "$from_ref")",
   "from_branch": "$(clean "$from_branch")",
-  "mode": "$mode",
+  "mode": "$from_mode",
+  "switched_to_images": "$switch_images",
+  "image_prefix_before": "$(clean "${prefix_before:-}")",
+  "version_before": "$(clean "${version_before:-}")",
   "layout": "$([ "$bundle" = 1 ] && echo bundle || echo git)",
   "dump": "$(clean "$dump")",
   "alembic_before": "$(clean "$alembic_before")",
@@ -480,6 +512,11 @@ env_drop_loaded
 # ---------------------------------------------------------------- 6. images
 step 6 "Getting the new images"
 if [ "$mode" = images ]; then
+  if [ "$switch_images" = 1 ]; then
+    env_set_line .env SUCKERPOT_INSTALL_MODE images
+    env_set_line .env SUCKERPOT_IMAGE_PREFIX "$image_prefix"
+    echo "      .env: SUCKERPOT_INSTALL_MODE=images, SUCKERPOT_IMAGE_PREFIX=$image_prefix"
+  fi
   env_set_line .env SUCKERPOT_VERSION "$target"
   env_drop_loaded
   if [ "$skip_verify" = 1 ]; then

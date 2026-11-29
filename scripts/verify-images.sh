@@ -140,7 +140,13 @@ identity="^https://github\\.com/$escaped/\\.github/workflows/release\\.yml@refs/
 # A split host verifies part of the images only: everything its compose stack would run must be in
 # that part. Compared by name (the stack may still name the running version, before the update).
 if [ "$role" != all ] && [ -z "$only" ]; then
-  rendered=$(dc config --images 2> /dev/null) || die "could not list the images of this host's stack (docker compose config failed)"
+  if ! rendered=$(dc config --images 2> /dev/null); then
+    # A core renders only once the link certificate exists (docker-compose.core.yml needs it).
+    if [ "$role" = core ] && [ -z "$(get SENSORS_LINK_TLS_CERT '')" ]; then
+      die "this core has no link certificate yet, so its stack cannot be rendered: run ./scripts/split.sh link-init first (it fetches the Valkey image it needs), then this command again"
+    fi
+    die "could not list the images of this host's stack (docker compose config failed)"
+  fi
   outside=""
   while IFS= read -r ref; do
     case $ref in "$prefix-"*) ;; *) continue ;; esac
