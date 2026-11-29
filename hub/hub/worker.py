@@ -270,8 +270,9 @@ async def main_async(argv: list[str]) -> int:
     try:
         if "--health" in argv:
             return 0 if await healthy(ctx) else 1
-        if not egress_check.egress_ok(report_tunnel.proxy_url_from_env()):
-            log.error("refusing to start: %s", egress_check.CODE)
+        refused = egress_check.refusal(report_tunnel.proxy_url_from_env())
+        if refused is not None:
+            log.error("refusing to start: %s", refused)
             return 3
         corroborator = Corroborator(s)
         directory = RdapDirectory()

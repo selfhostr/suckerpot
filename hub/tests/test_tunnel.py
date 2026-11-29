@@ -184,7 +184,9 @@ def test_a_half_set_proxy_pair_fails_closed() -> None:
 
 def test_the_only_non_internal_networks_are_hub_public_and_the_external_one() -> None:
     nets = _base()["networks"]
-    open_nets = {n for n, v in nets.items() if not v.get("internal")}
+    # hub-out is internal only with HUB_EGRESS_REQUIRE_PROXY=true (test_vpn_overlay.py).
+    assert nets["hub-out"]["internal"] == "${HUB_EGRESS_REQUIRE_PROXY:-false}"
+    open_nets = {n for n, v in nets.items() if v.get("internal") is not True}
     assert open_nets == {"hub-public", "hub-out"}
     overlay = _overlay()["services"]
     for proxy in (False, True):
@@ -204,8 +206,12 @@ def test_the_only_non_internal_networks_are_hub_public_and_the_external_one() ->
 def test_proxy_environment_is_set_for_egress_clients() -> None:
     for name in ("hub-worker", "hub-admin"):
         env = _overlay()["services"][name]["environment"]
-        # Empty when unset: no proxy variable counts (hub/hub/reports/tunnel.py, egress_check).
-        assert env["HTTPS_PROXY"] == "${HUB_EGRESS_PROXY:-}"
+        # Empty when both are unset: no proxy variable counts (hub/hub/reports/tunnel.py,
+        # egress_check). With the VPN overlay's password set, the hub-vpn proxy: never blanked.
+        assert env["HTTPS_PROXY"] == (
+            "${HUB_EGRESS_PROXY:-${HUB_VPN_PROXY_PASSWORD:+"
+            "http://egress:${HUB_VPN_PROXY_PASSWORD}@hub-vpn:8888}}"
+        )
         assert env["HTTP_PROXY"] == env["HTTPS_PROXY"]
         assert env["NO_PROXY"] == "hub-db,localhost,127.0.0.1"
 

@@ -5,10 +5,14 @@
 #
 # What changes: Caddy serves plain HTTP on one unprivileged port (Caddyfile.tunnel).
 # Outbound traffic of the worker and the admin CLI depends on HUB_EGRESS_PROXY:
-# - unset: direct egress through the base file's hub-out network (a hub on its own machine);
+# - unset: direct egress through the base file's hub-out network (a hub with a public address of
+#   its own; never one that shares its address with a node: add docker-compose.vpn.yml, last);
 # - set: an existing authenticated HTTP proxy (a VPN gateway) is the only way out. The two
 #   services join the proxy's network (HUB_EGRESS_NETWORK) instead of hub-out, so no service keeps
 #   a direct route out, and report mail goes through the proxy too (a CONNECT tunnel, then TLS).
+# With HUB_VPN_PROXY_PASSWORD set (the VPN overlay's settings) and HUB_EGRESS_PROXY unset, the
+# proxy variables name hub-vpn, so this file never blanks the VPN proxy, whatever the file order;
+# run without docker-compose.vpn.yml, the worker then refuses to start or finds no way out.
 # The network entry "hub-out${HUB_EGRESS_PROXY:+-proxy}${HUB_EGRESS_NETWORK:+-net}" picks hub-out or hub-out-proxy. A proxy
 # set without HUB_EGRESS_NETWORK fails closed (the placeholder network does not exist).
 # Needs Docker Compose 2.24 or newer (!override, !reset).
@@ -37,16 +41,16 @@ services:
   hub-worker:
     networks: !override [hub-internal, "hub-out${HUB_EGRESS_PROXY:+-proxy}${HUB_EGRESS_NETWORK:+-net}"]
     environment:
-      HTTPS_PROXY: ${HUB_EGRESS_PROXY:-}
-      HTTP_PROXY: ${HUB_EGRESS_PROXY:-}
+      HTTPS_PROXY: ${HUB_EGRESS_PROXY:-${HUB_VPN_PROXY_PASSWORD:+http://egress:${HUB_VPN_PROXY_PASSWORD}@hub-vpn:8888}}
+      HTTP_PROXY: ${HUB_EGRESS_PROXY:-${HUB_VPN_PROXY_PASSWORD:+http://egress:${HUB_VPN_PROXY_PASSWORD}@hub-vpn:8888}}
       NO_PROXY: hub-db,localhost,127.0.0.1
 
   # `hub-admin ranges refresh` fetches the CDN and Tor lists.
   hub-admin:
     networks: !override [hub-internal, "hub-out${HUB_EGRESS_PROXY:+-proxy}${HUB_EGRESS_NETWORK:+-net}"]
     environment:
-      HTTPS_PROXY: ${HUB_EGRESS_PROXY:-}
-      HTTP_PROXY: ${HUB_EGRESS_PROXY:-}
+      HTTPS_PROXY: ${HUB_EGRESS_PROXY:-${HUB_VPN_PROXY_PASSWORD:+http://egress:${HUB_VPN_PROXY_PASSWORD}@hub-vpn:8888}}
+      HTTP_PROXY: ${HUB_EGRESS_PROXY:-${HUB_VPN_PROXY_PASSWORD:+http://egress:${HUB_VPN_PROXY_PASSWORD}@hub-vpn:8888}}
       NO_PROXY: hub-db,localhost,127.0.0.1
 
 networks:

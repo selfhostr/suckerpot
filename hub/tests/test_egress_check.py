@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from hub import admin, egress_check
+from hub import admin, egress_check, worker
+from hub.config import Settings
 
 HEADER = "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\n"
 DEFAULT = "eth0\t00000000\t0100A8C0\t0003\t0\t0\t0\t00000000\t0\t0\t0\n"
@@ -75,3 +77,102 @@ async def test_online_admin_command_refuses_with_a_proxy_and_a_default_route(
     )
     await engine.dispose()
     assert code == 1 and lines == [egress_check.CODE]
+
+
+# --- HUB_EGRESS_REQUIRE_PROXY: no proxy where one is required ---
+
+
+@pytest.mark.parametrize("value", ["true", "TRUE", " yes ", "1", "on", "anything"])
+def test_proxy_requirement_is_on_for_any_value_but_an_off_one(value: str) -> None:
+    assert egress_check.proxy_required(value)
+
+
+@pytest.mark.parametrize("value", ["", "0", "false", "False", "no", "off"])
+def test_proxy_requirement_off_values(value: str) -> None:
+    assert not egress_check.proxy_required(value)
+
+
+def test_proxy_requirement_reads_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv(egress_check.REQUIRE_VAR, raising=False)
+    assert not egress_check.proxy_required()
+    monkeypatch.setenv(egress_check.REQUIRE_VAR, "true")
+    assert egress_check.proxy_required()
+
+
+def test_refusal_codes(tmp_path: Path) -> None:
+    (tmp_path / "local").mkdir()
+    (tmp_path / "default").mkdir()
+    local, default = _file(tmp_path / "local", LOCAL), _file(tmp_path / "default", DEFAULT)
+    no6 = tmp_path / "no-ipv6"
+    proxy = "http://egress:pw@hub-vpn:8888"
+    # Required and missing: refused whatever the routes say (a direct route is the leak).
+    assert egress_check.refusal(None, True, default, no6) == egress_check.PROXY_REQUIRED_CODE
+    assert egress_check.refusal("", True, local, no6) == egress_check.PROXY_REQUIRED_CODE
+    # Required and set: the default-route check still applies.
+    assert egress_check.refusal(proxy, True, default, no6) == egress_check.CODE
+    assert egress_check.refusal(proxy, True, local, no6) is None
+    # Not required: the direct mode is allowed.
+    assert egress_check.refusal(None, False, default, no6) is None
+    assert egress_check.refusal(proxy, False, default, no6) == egress_check.CODE
+    assert egress_check.PROXY_REQUIRED_CODE == "egress_proxy_required"
+
+
+async def test_online_admin_command_refuses_without_a_required_proxy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(egress_check, "ROUTE_FILE", _file(tmp_path, DEFAULT))
+    for name in (
+        "HTTPS_PROXY",
+        "HTTP_PROXY",
+        "ALL_PROXY",
+        "https_proxy",
+        "http_proxy",
+        "all_proxy",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv(egress_check.REQUIRE_VAR, "true")
+    engine = create_async_engine("postgresql+asyncpg://nobody@localhost/none")  # never connects
+    lines: list[str] = []
+    code = await admin.run(
+        ["ranges", "refresh"],
+        sessionmaker=async_sessionmaker(engine),
+        out=lines.append,
+        actor="op",
+    )
+    await engine.dispose()
+    assert code == 1 and lines == [egress_check.PROXY_REQUIRED_CODE]
+
+
+@pytest.mark.parametrize(
+    ("env", "routes", "expected"),
+    [
+        ({egress_check.REQUIRE_VAR: "true"}, LOCAL, egress_check.PROXY_REQUIRED_CODE),
+        ({"HTTPS_PROXY": "http://egress:pw@hub-vpn:8888"}, DEFAULT, egress_check.CODE),
+    ],
+)
+async def test_worker_refuses_to_start(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    env: dict[str, str],
+    routes: str,
+    expected: str,
+) -> None:
+    monkeypatch.setattr(egress_check, "ROUTE_FILE", _file(tmp_path, routes))
+    monkeypatch.setattr(egress_check, "ROUTE6_FILE", tmp_path / "no-ipv6")
+    for name in (
+        "HTTPS_PROXY",
+        "HTTP_PROXY",
+        "ALL_PROXY",
+        "https_proxy",
+        "http_proxy",
+        "all_proxy",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.delenv(egress_check.REQUIRE_VAR, raising=False)
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    settings = SimpleNamespace(worker_database_url="postgresql+asyncpg://nobody@localhost/none")
+    monkeypatch.setattr(Settings, "from_env", staticmethod(lambda: settings))
+    assert await worker.main_async([]) == 3
+    assert expected in caplog.text

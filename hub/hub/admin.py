@@ -344,8 +344,9 @@ async def run(
         sessionmaker = make_sessionmaker(engine)
     who = actor or os.environ.get("HUB_ADMIN_ACTOR", "cli")
     if args.cmd == "ranges" and args.action == "refresh":
-        if not egress_check.egress_ok(report_tunnel.proxy_url_from_env()):
-            out(egress_check.CODE)  # a proxy is set but a direct route exists: never go online
+        refused = egress_check.refusal(report_tunnel.proxy_url_from_env())
+        if refused is not None:
+            out(refused)  # a direct route with a proxy, or no proxy where one is required
             return 1
     owner_engine = None
     if owner is None and args.cmd in OWNER_COMMANDS:
@@ -1231,8 +1232,9 @@ async def _ranges(
         for r in rows:
             out(f"{r.source}\t{r.n} prefixes\tfetched {r.day}")
         return 0
-    if not egress_check.egress_ok(report_tunnel.proxy_url_from_env()):
-        out(egress_check.CODE)  # a proxy is set but a direct route exists: refuse to go online
+    refused = egress_check.refusal(report_tunnel.proxy_url_from_env())
+    if refused is not None:
+        out(refused)  # a direct route with a proxy, or no proxy where one is required
         return 1
     import importlib
 

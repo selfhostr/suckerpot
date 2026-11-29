@@ -10,9 +10,10 @@ Every example uses placeholders. The public name is `hub.example.org`, and addre
 
 Run the hub on its own host, not on a node's connection.
 
-- **Never on a home line.** A node's home address must never be the hub's address, and must never be the address that sends abuse reports. A home line also changes IP addresses and goes down often.
+- **Never directly on a home line.** A node's home address must never be the hub's address, and must never be the address that sends abuse reports. A home line also changes IP addresses and goes down often. A hub at home is only acceptable [behind a tunnel](#behind-a-tunnel) (inbound) with [its own VPN](#vpn-egress) (outbound).
 - **Not on a node.** Keep the hub off any machine that runs a sensor or a node's dashboard.
 - **A machine you can dedicate.** A small virtual server in a data centre is the usual choice.
+- **Behind the same public address as a node? Then no direct egress.** A hub that shares its public IP address with a node (the same host, or a VM behind the same home router as the sensors) **must not use direct egress**: every RDAP lookup, report mail, list fetch and abuse.ch submission would leave from that address and tie it to the hub. Serve it [behind a tunnel](#behind-a-tunnel) and send everything out through [the hub's own VPN](#vpn-egress) (`docker-compose.vpn.yml`).
 
 The host needs:
 
@@ -99,11 +100,11 @@ Three database roles keep the parts apart. `hub_api` can write nodes, nonces, ch
 
 ### Upgrades
 
-Pull the new code, then run `docker compose up -d --build` from `hub/`. Migrations run again on their own. The worker runs one copy only. Keep it that way. With a [standby hub](#standby-hub), upgrade the primary first (its migrations reach the standby by replication), then the standby.
+Pull the new code, then run `docker compose up -d --build` from `hub/`. With overlays, every `docker compose` command, this one and the `run --rm hub-admin` examples of this guide included, must load the same files: set `COMPOSE_FILE` in `.env` (see [VPN egress](#vpn-egress)) rather than typing `-f` flags. Migrations run again on their own. The worker runs one copy only. Keep it that way. With a [standby hub](#standby-hub), upgrade the primary first (its migrations reach the standby by replication), then the standby.
 
 ## Behind a tunnel
 
-Use this mode when the host already uses ports 80 and 443, or when you do not want to expose the host at all. A Cloudflare Tunnel connector (`cloudflared`, on another machine) sends plain HTTP to one host port and Cloudflare ends TLS. The worker reaches the internet either directly (a hub on a machine of its own) or only through an existing authenticated HTTP proxy, such as a VPN gateway (a hub that shares a host with a node).
+Use this mode when the host already uses ports 80 and 443, or when you do not want to expose the host at all. A Cloudflare Tunnel connector (`cloudflared`, on another machine) sends plain HTTP to one host port and Cloudflare ends TLS. The worker reaches the internet either directly (a hub on a machine of its own) or only through an authenticated HTTP proxy: an existing one on the same host (a node's VPN gateway), or the hub's own (see [VPN egress](#vpn-egress), required when the hub shares its public address with a node).
 
 ```bash
 docker compose -f docker-compose.yml -f docker-compose.tunnel.yml up -d --build
@@ -124,7 +125,7 @@ What the overlay changes:
 
 - **Caddy** loads `Caddyfile.tunnel` instead of `Caddyfile`. It serves plain HTTP on 8080 for both names, needs no capability and no sysctl, and is the only service with a published port. A test keeps `Caddyfile.tunnel` identical to `Caddyfile` apart from the site addresses, the trust settings and the forwarding header.
 - **Client addresses.** Caddy trusts the `Cf-Connecting-Ip` header only from `HUB_TRUSTED_PROXY`, and rewrites `X-Forwarded-For` with that address for `hub-api`. The rate limits then work per client and not per tunnel. The main `Caddyfile` has no such trust. When the connector runs on another machine, Docker's iptables rules keep its real source address, so set `HUB_TRUSTED_PROXY` to the connector's address. Only when the connector runs on the hub host itself (or a connection arrives through Docker's userland proxy) does Caddy see the gateway of the `hub-public` bridge instead: then use the first address of `HUB_PUBLIC_SUBNET` (`198.18.77.1` by default). The value accepts several space-separated addresses or ranges. To check which peer Caddy sees, send one request through the tunnel and run `docker compose exec caddy netstat -tn | grep :8080`: the foreign address of the connection is the peer. This only reads the live socket table; nothing is logged. Either way, anyone who can reach the host port can name any client address, so firewall that port to the tunnel connector only, and keep `HUB_BIND` private.
-- **Outbound traffic without a proxy.** With `HUB_EGRESS_PROXY` unset, `hub-worker` and `hub-admin` keep the base file's `hub-out` network and reach RDAP, the report mailbox, the corroboration sources, the range lists and abuse.ch directly from the host's address. Use this only on a machine of its own (a VM with its own public address); **never on a host that also runs a node**, whose address must never send anything (see [Where to run the hub](#where-to-run-the-hub)).
+- **Outbound traffic without a proxy.** With `HUB_EGRESS_PROXY` unset, `hub-worker` and `hub-admin` keep the base file's `hub-out` network and reach RDAP, the report mailbox, the corroboration sources, the range lists and abuse.ch directly from the host's address. Use this only on a machine with a public address of its own; **never on a host that shares its public address with a node** (the same host, or a VM behind the same router), whose address must never send anything (see [Where to run the hub](#where-to-run-the-hub)). There, add the [VPN egress overlay](#vpn-egress).
 - **Outbound traffic with a proxy.** `hub-worker` and `hub-admin` join the proxy's network instead of `hub-out` and get `HTTPS_PROXY` and `HTTP_PROXY`, so no service has a direct route out. RDAP, the corroboration sources, the range lists and the abuse.ch submissions all go through the proxy. The overlay picks the network with the entry `hub-out${HUB_EGRESS_PROXY:+-proxy}${HUB_EGRESS_NETWORK:+-net}`: neither variable gives `hub-out`, both give the proxy network, and one without the other names a network that does not exist, so compose refuses to start (a half-set pair never falls back to direct egress).
 - **The egress network must have no other route.** Create it with `internal: true` and put only the proxy on it as the uplink. The worker checks this at start: when a proxy variable is set and the container has a default route, it logs the code `egress_default_route` and refuses to start.
 
@@ -137,6 +138,62 @@ Things to know:
 - **Cloudflare sees client addresses and request contents.** It ends TLS, so it handles every request. The "no client address is logged" promise covers the hub only. Turn off Cloudflare logging and analytics for these hostnames where you can, and tell nodes that this mode puts a third party in the path.
 - **Report mail goes through the proxy too** (when one is set). When `HTTPS_PROXY`, `HTTP_PROXY` or `ALL_PROXY` is set (upper or lower case), the mailer opens an HTTP `CONNECT` tunnel to the SMTP host through the proxy (Basic proxy authentication from the URL, percent-decoded), then uses implicit TLS on port 465 or STARTTLS otherwise, with full certificate and host name checks against `HUB_SMTP_HOST`. In this mode TLS is always required, whatever `HUB_SMTP_STARTTLS` says, and there is never a direct connection or a fallback to one. A literal SMTP address must be public. If the proxy or the VPN is down, refuses the tunnel, or the link breaks before the message is sent, the mailer logs a constant code (`proxy_unreachable`, `proxy_refused`, `smtp_link_down`, ...), never a password, and leaves the reports approved and queued for the next run. Only a definitive SMTP answer from the server marks a report failed.
 - **Keep the proxy credentials secret.** They live in `.env`, which is never committed.
+
+## VPN egress
+
+A hub that shares its public IP address with a node must not use direct egress. That is the case for a hub on the node's host, and for a hub VM behind the same home router as the sensors, even behind a tunnel: the tunnel only carries inbound traffic. `docker-compose.vpn.yml` gives the hub a WireGuard tunnel of its own and makes it the only way out for `hub-worker` and `hub-admin`.
+
+Such a hub must use the [tunnel overlay](#behind-a-tunnel) too. Without it, Caddy publishes ports 80 and 443 and asks Let's Encrypt for certificates from the shared address. In tunnel mode Caddy has `auto_https off` and opens no outbound connection, but it keeps the route of the `hub-public` bridge (needed for its published port): the VPN overlay does not change Caddy.
+
+Set these in `.env`. The first two lines make every plain `docker compose` command load the three files, and refuse to go online when one does not:
+
+```bash
+COMPOSE_FILE=docker-compose.yml:docker-compose.tunnel.yml:docker-compose.vpn.yml
+HUB_EGRESS_REQUIRE_PROXY=true
+HUB_VPN_WG_PRIVATE_KEY=...
+HUB_VPN_WG_PEER_PUBLIC_KEY=...
+HUB_VPN_WG_ADDRESSES=...
+HUB_VPN_WG_ENDPOINT_IP=...
+HUB_VPN_WG_ENDPOINT_PORT=...
+HUB_VPN_PROXY_PASSWORD=...
+```
+
+Then start it, from `hub/`, with no `-f` flag:
+
+```bash
+docker compose up -d --build
+```
+
+With explicit `-f` flags, put `docker-compose.vpn.yml` last. Without the tunnel overlay (only for a hub with a public address of its own that still wants a VPN): `COMPOSE_FILE=docker-compose.yml:docker-compose.vpn.yml`. The overlay needs Docker Compose 2.24 or newer and Docker Engine 28 or newer (the isolated gateway mode of `hub-egress`; Engine 28 also has the fix for CVE-2024-29018, where containers on internal networks could resolve external names through the host).
+
+| Variable | Meaning |
+| --- | --- |
+| `COMPOSE_FILE` | The files every `docker compose` command loads, separated by `:`. Without it, a command typed without the three `-f` flags (an upgrade, `run --rm hub-admin ...`) recreates the worker without the VPN |
+| `HUB_EGRESS_REQUIRE_PROXY` | `true`: the worker and the online admin commands (`ranges refresh`) refuse to go online without a proxy (code `egress_proxy_required`), and the base file's `hub-out` network becomes internal (no route out). The safety net for a command run without the overlay. Exactly `true` or unset |
+| `HUB_VPN_WG_PRIVATE_KEY` | `[Interface] PrivateKey` |
+| `HUB_VPN_WG_PEER_PUBLIC_KEY` | `[Peer] PublicKey` |
+| `HUB_VPN_WG_ADDRESSES` | `[Interface] Address`. IPv6 entries are dropped (the Docker networks have no IPv6) |
+| `HUB_VPN_WG_ENDPOINT_IP` | The IPv4 address of `[Peer] Endpoint` (not a host name) |
+| `HUB_VPN_WG_ENDPOINT_PORT` | The port of `[Peer] Endpoint` |
+| `HUB_VPN_PROXY_PASSWORD` | Password of the internal HTTP proxy (user `egress`). Letters and digits only, for example `openssl rand -hex 24` |
+
+The `HUB_VPN_*` values mirror the node's `VPN_WG_*` settings and come from your provider's WireGuard `.conf` file. Use a key of its own (a separate device at the provider), not a node's, and **a different exit from any node**: another server, region or provider. A node and a hub that leave through the same VPN address are linked as surely as by the home address.
+
+All six `HUB_VPN_*` values are required: compose refuses to start when one is missing. Leave `HUB_EGRESS_PROXY` and `HUB_EGRESS_NETWORK` unset: compose also refuses to start when either is set with this overlay, so there is only ever one way out.
+
+What the overlay changes:
+
+- **`hub-vpn`** is the node's `vpn` service: the same gluetun image, pinned by the same digest (no new image to pull from elsewhere or to sign), the same settings, and the node's entrypoint and health check from `../vpn/`. It reads the WireGuard values from `.env` (there is no upload from a dashboard on the hub), keeps its own firewall closed outside the tunnel, resolves names through the tunnel, publishes no port, and serves an authenticated HTTP proxy on port 8888 of the internal `hub-egress` network. It is the only member of `hub-vpn-uplink`, the bridge the WireGuard handshake leaves through.
+- **`hub-worker` and `hub-admin`** are on `hub-internal` and `hub-egress` only, both internal, so they have no default route. They resolve no external name themselves (`dns: 127.0.0.1`; Docker's embedded resolver still answers `hub-db` and `hub-vpn`). `HTTPS_PROXY` and `HTTP_PROXY` point at `hub-vpn`, so RDAP, the report mail (a `CONNECT` tunnel, then TLS, see [Behind a tunnel](#behind-a-tunnel)), the corroboration sources, the range lists and the abuse.ch submissions all leave through the VPN, which resolves the names. They wait for `hub-vpn` to be healthy.
+- **The egress check refuses in both directions.** The overlay sets `HUB_EGRESS_REQUIRE_PROXY=true` for both services: with no proxy they refuse with `egress_proxy_required`, and with a proxy and a default route they refuse with `egress_default_route`.
+- **`hub-out` becomes internal, and the tunnel file never blanks the VPN proxy.** With `HUB_VPN_PROXY_PASSWORD` set, the tunnel overlay's proxy variables name `hub-vpn` too. With the files in the wrong order (the tunnel overlay after this one), the worker keeps the proxy but sits on the internal `hub-out`: no route at all. With the tunnel overlay but not this one, the worker has the proxy and a default route, so it refuses to start.
+- **If the tunnel is down, nothing leaves.** Lookups fail and the reports stay queued for the next run. There is never a fallback to direct egress.
+
+Check the exit address with `docker compose exec hub-vpn cat /gluetun/ip`: it must be the VPN's address, never the address of your line or of a node's VPN. Adding the overlay to a running hub changes the `hub-out` network: run `docker compose down` with the old files first (before you set `COMPOSE_FILE`, or with the old `-f` flags), then `docker compose up -d`. The volumes are external, so the data is kept. When you update the pinned gluetun image of the node, update `hub-vpn` too (a test checks that both use the same image).
+
+What still leaves from the host's own address: `docker compose pull`, the image builds (`--build` installs packages) and the host's own updates. Run them where that is acceptable, or route the host through a VPN too.
+
+The [replication overlay](#standby-hub) has not been tested together with this one. It adds `hub-repl`, a plain bridge, to `hub-db` only: `hub-db` then has a route out from the host's address, meant only for the other hub's tunnel address. Keep the `DOCKER-USER` rule that limits it to that peer (see [Standby hub](#standby-hub)). The worker and the admin CLI are not on `hub-repl`.
 
 ## Configuration
 
