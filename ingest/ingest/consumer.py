@@ -20,6 +20,13 @@ the stream is trimmed with ``XTRIM MINID ~ <last acked id>``, but only once that
 pending list has been drained, so entries that were never read cannot be trimmed away. Run
 exactly one ingest instance.
 
+Duplicates. A sensor retries an ``XADD`` that timed out on a flaky link (the publisher's retry),
+and the broker may already have applied the first one: the same event then sits twice in the
+stream under two entry ids. Ingest keeps the digests of the last ``DEDUP_WINDOW`` stored events and
+acknowledges, without storing, an event that is byte-for-byte one of them (same sensor, session,
+microsecond timestamp, type and data). The window lives in memory only: a duplicate that straddles
+an ingest restart is stored twice, which is rare and only inflates a session's counters.
+
 Defences against a misbehaving producer: an event whose ``sensor`` differs from the stream
 suffix, or whose ``session_id`` starts with ``burst-`` (reserved for flood groups, see
 ``db/migrations/versions/0034_session_floods.py``), is dropped (counted); entry ids far in the
@@ -31,9 +38,11 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import json
 import logging
 import time
+from collections import deque
 from collections.abc import Iterable, Sequence
 from datetime import UTC, datetime
 from typing import Any
@@ -71,11 +80,38 @@ ERROR_CHARS = 200
 STATE_INTERVAL_S = 30.0
 STATE_TIMEOUT_S = 5.0
 MAX_STREAM_BACKOFF_S = 30.0
+# How many stored events are remembered to recognise a retried XADD (see "Duplicates"). The retry
+# follows the original closely (the sensor holds the events behind it), so a short window is enough.
+DEDUP_WINDOW = 4096
 # SQLSTATEs that mean the server (not the statement) is unavailable: retried forever.
 OUTAGE_SQLSTATES = frozenset({"57P01", "57P02", "57P03", "53300"})
 
 Message = tuple[bytes | str, dict[Any, Any]]
 Parsed = tuple[list[tuple[bytes | str, Event]], list[Any], int]
+
+
+class RecentEvents:
+    """The digests of the last ``size`` stored events, oldest dropped first."""
+
+    def __init__(self, size: int = DEDUP_WINDOW) -> None:
+        self.size = size
+        self._order: deque[bytes] = deque()
+        self._seen: set[bytes] = set()
+
+    @staticmethod
+    def key(ev: Event) -> bytes:
+        return hashlib.blake2b(ev.model_dump_json().encode("utf-8"), digest_size=16).digest()
+
+    def __contains__(self, key: bytes) -> bool:
+        return key in self._seen
+
+    def add(self, key: bytes) -> None:
+        if key in self._seen:
+            return
+        self._order.append(key)
+        self._seen.add(key)
+        if len(self._order) > self.size:
+            self._seen.discard(self._order.popleft())
 
 
 def preview(fields: dict[Any, Any] | None) -> str:
@@ -132,6 +168,8 @@ class Consumer:
         # Streams whose pending list is not yet fully drained: trimming them is unsafe.
         self.draining: set[str] = set()
         self.sensor_mismatches = 0
+        self.recent = RecentEvents()
+        self.duplicates = 0
         self._last_warn: dict[str, float] = {}
         # Consecutive failed batches of kind "other" per stream (drives bisection).
         self.failures: dict[str, int] = {}
@@ -243,6 +281,7 @@ class Consumer:
         """
         good, bad, mismatched = parse_messages(messages, stream_sensor(stream))
         self.sensor_mismatches += mismatched
+        good = self._drop_duplicates(stream, good, bad)
         await self._ack(stream, bad)
         done: list[Any] = []
         poisoned: list[tuple[bytes | str, Event, Exception]] = []
@@ -379,6 +418,7 @@ class Consumer:
                 stream,
                 self.sensor_mismatches,
             )
+        good = self._drop_duplicates(stream, good, bad)
         done: list[Any] = []
         if good:
             try:
@@ -415,11 +455,40 @@ class Consumer:
                 done.append(msg_id)
         return dropped
 
+    def _drop_duplicates(
+        self, stream: str, good: list[tuple[bytes | str, Event]], bad: list[Any]
+    ) -> list[tuple[bytes | str, Event]]:
+        """Keep the events not stored already (nor earlier in this batch); the ids of the others
+        go to ``bad``, so they are acknowledged without being stored (a retried XADD)."""
+        kept: list[tuple[bytes | str, Event]] = []
+        batch: set[bytes] = set()
+        dropped = 0
+        for msg_id, ev in good:
+            key = RecentEvents.key(ev)
+            if key in self.recent or key in batch:
+                bad.append(msg_id)
+                dropped += 1
+                continue
+            batch.add(key)
+            kept.append((msg_id, ev))
+        if dropped:
+            self.duplicates += dropped
+            self._warn(
+                "duplicate:" + stream,
+                "dropped %d repeated event(s) on %s (a retried send; total %d)",
+                dropped,
+                stream,
+                self.duplicates,
+            )
+        return kept
+
     async def _write(self, events: list[Event]) -> None:
         if self.enricher is None and self.guard is None:
             await write_batch(self.factory, events)
         else:
             await write_batch(self.factory, events, self.enricher, self.guard)
+        for ev in events:  # committed: a retried copy of any of them is now a duplicate
+            self.recent.add(RecentEvents.key(ev))
 
     async def _trim(self, stream: str, ids: Sequence[Any]) -> None:
         if stream in self.draining:
