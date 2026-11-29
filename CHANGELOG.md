@@ -11,6 +11,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 - `proxmox-firewall.sh --deny-from ADDR` (repeat it, any role): drops everything from that host before the first accept, so it reaches nothing on the VM even when `--admin-from` covers it, for example the hub VM on the core's LAN. It is refused when it covers `--admin-from`, a `--private-from`, a `--link-peer` or an `--allow-ping-from`.
 - `proxmox-firewall.sh --role core` answers ping: ICMP echo (ICMPv6 for an IPv6 source) from `--admin-from` and from each new `--allow-ping-from ADDR`. `policy_in: DROP` dropped it before. Role `all` writes the same file as before.
+- Hub: VPN egress of its own (`hub/docker-compose.vpn.yml`). A hub that shares its public address with a node (on the node's host, or a VM behind the same home router, even behind a Cloudflare Tunnel) must not use direct egress: its RDAP lookups, report mail, list fetches and abuse.ch submissions would leave from that address. The overlay adds `hub-vpn`, the node's `vpn` service (the same gluetun image pinned by the same digest, the same settings, entrypoint and health check) with WireGuard settings from `hub/.env` (`HUB_VPN_WG_PRIVATE_KEY`, `HUB_VPN_WG_PEER_PUBLIC_KEY`, `HUB_VPN_WG_ADDRESSES`, `HUB_VPN_WG_ENDPOINT_IP`, `HUB_VPN_WG_ENDPOINT_PORT`, `HUB_VPN_PROXY_PASSWORD`, all required). `hub-worker` and `hub-admin` then sit on internal networks only, with `HTTPS_PROXY` set to the `hub-vpn` proxy; the egress check still refuses to run with a default route, `hub-out` becomes internal so a wrong file order gives no route at all, and compose refuses to start when `HUB_EGRESS_PROXY` or `HUB_EGRESS_NETWORK` is also set. See [VPN egress](hub/README.md#vpn-egress).
+
+### Changed
+
+- Hub docs: [Where to run the hub](hub/README.md#where-to-run-the-hub) and [Behind a tunnel](hub/README.md#behind-a-tunnel) now say that a hub behind the same public address as a node must not use direct egress, and point to the VPN overlay.
 
 ### Fixed
 

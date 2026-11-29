@@ -10,9 +10,10 @@ Every example uses placeholders. The public name is `hub.example.org`, and addre
 
 Run the hub on its own host, not on a node's connection.
 
-- **Never on a home line.** A node's home address must never be the hub's address, and must never be the address that sends abuse reports. A home line also changes IP addresses and goes down often.
+- **Never directly on a home line.** A node's home address must never be the hub's address, and must never be the address that sends abuse reports. A home line also changes IP addresses and goes down often. A hub at home is only acceptable [behind a tunnel](#behind-a-tunnel) (inbound) with [its own VPN](#vpn-egress) (outbound).
 - **Not on a node.** Keep the hub off any machine that runs a sensor or a node's dashboard.
 - **A machine you can dedicate.** A small virtual server in a data centre is the usual choice.
+- **Behind the same public address as a node? Then no direct egress.** A hub that shares its public IP address with a node (the same host, or a VM behind the same home router as the sensors) **must not use direct egress**: every RDAP lookup, report mail, list fetch and abuse.ch submission would leave from that address and tie it to the hub. Serve it [behind a tunnel](#behind-a-tunnel) and send everything out through [the hub's own VPN](#vpn-egress) (`docker-compose.vpn.yml`).
 
 The host needs:
 
@@ -103,7 +104,7 @@ Pull the new code, then run `docker compose up -d --build` from `hub/`. Migratio
 
 ## Behind a tunnel
 
-Use this mode when the host already uses ports 80 and 443, or when you do not want to expose the host at all. A Cloudflare Tunnel connector (`cloudflared`, on another machine) sends plain HTTP to one host port and Cloudflare ends TLS. The worker reaches the internet either directly (a hub on a machine of its own) or only through an existing authenticated HTTP proxy, such as a VPN gateway (a hub that shares a host with a node).
+Use this mode when the host already uses ports 80 and 443, or when you do not want to expose the host at all. A Cloudflare Tunnel connector (`cloudflared`, on another machine) sends plain HTTP to one host port and Cloudflare ends TLS. The worker reaches the internet either directly (a hub on a machine of its own) or only through an authenticated HTTP proxy: an existing one on the same host (a node's VPN gateway), or the hub's own (see [VPN egress](#vpn-egress), required when the hub shares its public address with a node).
 
 ```bash
 docker compose -f docker-compose.yml -f docker-compose.tunnel.yml up -d --build
@@ -124,7 +125,7 @@ What the overlay changes:
 
 - **Caddy** loads `Caddyfile.tunnel` instead of `Caddyfile`. It serves plain HTTP on 8080 for both names, needs no capability and no sysctl, and is the only service with a published port. A test keeps `Caddyfile.tunnel` identical to `Caddyfile` apart from the site addresses, the trust settings and the forwarding header.
 - **Client addresses.** Caddy trusts the `Cf-Connecting-Ip` header only from `HUB_TRUSTED_PROXY`, and rewrites `X-Forwarded-For` with that address for `hub-api`. The rate limits then work per client and not per tunnel. The main `Caddyfile` has no such trust. When the connector runs on another machine, Docker's iptables rules keep its real source address, so set `HUB_TRUSTED_PROXY` to the connector's address. Only when the connector runs on the hub host itself (or a connection arrives through Docker's userland proxy) does Caddy see the gateway of the `hub-public` bridge instead: then use the first address of `HUB_PUBLIC_SUBNET` (`198.18.77.1` by default). The value accepts several space-separated addresses or ranges. To check which peer Caddy sees, send one request through the tunnel and run `docker compose exec caddy netstat -tn | grep :8080`: the foreign address of the connection is the peer. This only reads the live socket table; nothing is logged. Either way, anyone who can reach the host port can name any client address, so firewall that port to the tunnel connector only, and keep `HUB_BIND` private.
-- **Outbound traffic without a proxy.** With `HUB_EGRESS_PROXY` unset, `hub-worker` and `hub-admin` keep the base file's `hub-out` network and reach RDAP, the report mailbox, the corroboration sources, the range lists and abuse.ch directly from the host's address. Use this only on a machine of its own (a VM with its own public address); **never on a host that also runs a node**, whose address must never send anything (see [Where to run the hub](#where-to-run-the-hub)).
+- **Outbound traffic without a proxy.** With `HUB_EGRESS_PROXY` unset, `hub-worker` and `hub-admin` keep the base file's `hub-out` network and reach RDAP, the report mailbox, the corroboration sources, the range lists and abuse.ch directly from the host's address. Use this only on a machine with a public address of its own; **never on a host that shares its public address with a node** (the same host, or a VM behind the same router), whose address must never send anything (see [Where to run the hub](#where-to-run-the-hub)). There, add the [VPN egress overlay](#vpn-egress).
 - **Outbound traffic with a proxy.** `hub-worker` and `hub-admin` join the proxy's network instead of `hub-out` and get `HTTPS_PROXY` and `HTTP_PROXY`, so no service has a direct route out. RDAP, the corroboration sources, the range lists and the abuse.ch submissions all go through the proxy. The overlay picks the network with the entry `hub-out${HUB_EGRESS_PROXY:+-proxy}${HUB_EGRESS_NETWORK:+-net}`: neither variable gives `hub-out`, both give the proxy network, and one without the other names a network that does not exist, so compose refuses to start (a half-set pair never falls back to direct egress).
 - **The egress network must have no other route.** Create it with `internal: true` and put only the proxy on it as the uplink. The worker checks this at start: when a proxy variable is set and the container has a default route, it logs the code `egress_default_route` and refuses to start.
 
@@ -137,6 +138,39 @@ Things to know:
 - **Cloudflare sees client addresses and request contents.** It ends TLS, so it handles every request. The "no client address is logged" promise covers the hub only. Turn off Cloudflare logging and analytics for these hostnames where you can, and tell nodes that this mode puts a third party in the path.
 - **Report mail goes through the proxy too** (when one is set). When `HTTPS_PROXY`, `HTTP_PROXY` or `ALL_PROXY` is set (upper or lower case), the mailer opens an HTTP `CONNECT` tunnel to the SMTP host through the proxy (Basic proxy authentication from the URL, percent-decoded), then uses implicit TLS on port 465 or STARTTLS otherwise, with full certificate and host name checks against `HUB_SMTP_HOST`. In this mode TLS is always required, whatever `HUB_SMTP_STARTTLS` says, and there is never a direct connection or a fallback to one. A literal SMTP address must be public. If the proxy or the VPN is down, refuses the tunnel, or the link breaks before the message is sent, the mailer logs a constant code (`proxy_unreachable`, `proxy_refused`, `smtp_link_down`, ...), never a password, and leaves the reports approved and queued for the next run. Only a definitive SMTP answer from the server marks a report failed.
 - **Keep the proxy credentials secret.** They live in `.env`, which is never committed.
+
+## VPN egress
+
+A hub that shares its public IP address with a node must not use direct egress. That is the case for a hub on the node's host, and for a hub VM behind the same home router as the sensors, even behind a tunnel: the tunnel only carries inbound traffic. `docker-compose.vpn.yml` gives the hub a WireGuard tunnel of its own and makes it the only way out for `hub-worker` and `hub-admin`. Add it last, after the other overlays:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.tunnel.yml -f docker-compose.vpn.yml up -d --build
+```
+
+Without the tunnel overlay (a hub with its own ports 80 and 443): `docker compose -f docker-compose.yml -f docker-compose.vpn.yml up -d --build`. The overlay needs Docker Compose 2.24 or newer.
+
+Set these in `.env` (see `.env.example`, "VPN egress"). They mirror the node's `VPN_WG_*` settings and come from your provider's WireGuard `.conf` file. Use a key of its own (a separate device at the provider), not a node's.
+
+| Variable | Meaning |
+| --- | --- |
+| `HUB_VPN_WG_PRIVATE_KEY` | `[Interface] PrivateKey` |
+| `HUB_VPN_WG_PEER_PUBLIC_KEY` | `[Peer] PublicKey` |
+| `HUB_VPN_WG_ADDRESSES` | `[Interface] Address`. IPv6 entries are dropped (the Docker networks have no IPv6) |
+| `HUB_VPN_WG_ENDPOINT_IP` | The IPv4 address of `[Peer] Endpoint` (not a host name) |
+| `HUB_VPN_WG_ENDPOINT_PORT` | The port of `[Peer] Endpoint` |
+| `HUB_VPN_PROXY_PASSWORD` | Password of the internal HTTP proxy (user `egress`). Letters and digits only, for example `openssl rand -hex 24` |
+
+All six are required: compose refuses to start when one is missing. Leave `HUB_EGRESS_PROXY` and `HUB_EGRESS_NETWORK` unset: compose also refuses to start when either is set with this overlay, so there is only ever one way out.
+
+What the overlay changes:
+
+- **`hub-vpn`** is the node's `vpn` service: the same gluetun image, pinned by the same digest (no new image to pull from elsewhere or to sign), the same settings, and the node's entrypoint and health check from `../vpn/`. It reads the WireGuard values from `.env` (there is no upload from a dashboard on the hub), keeps its own firewall closed outside the tunnel, resolves names through the tunnel, publishes no port, and serves an authenticated HTTP proxy on port 8888 of the internal `hub-egress` network. It is the only member of `hub-vpn-uplink`, the bridge the WireGuard handshake leaves through.
+- **`hub-worker` and `hub-admin`** are on `hub-internal` and `hub-egress` only, both internal, so they have no default route. `HTTPS_PROXY` and `HTTP_PROXY` point at `hub-vpn`, so RDAP, the report mail (a `CONNECT` tunnel, then TLS, see [Behind a tunnel](#behind-a-tunnel)), the corroboration sources, the range lists and the abuse.ch submissions all leave through the VPN. They wait for `hub-vpn` to be healthy.
+- **The egress check still applies.** The proxy variables are set, so the worker and the online admin commands refuse to run (code `egress_default_route`) if the container has a default route.
+- **`hub-out` becomes internal.** Even with the files in the wrong order (the tunnel overlay after this one), the worker gets no direct route out: it gets no route at all.
+- **If the tunnel is down, nothing leaves.** Lookups fail and the reports stay queued for the next run. There is never a fallback to direct egress.
+
+Check the exit address with `docker compose exec hub-vpn cat /gluetun/ip`: it must be the VPN's address, never the address of your line. Adding the overlay to a running hub changes the `hub-out` network: run `docker compose ... down` with the old file list first, then `up -d` with the new one. The volumes are external, so the data is kept. When you update the pinned gluetun image of the node, update `hub-vpn` too (a test checks that both use the same image).
 
 ## Configuration
 

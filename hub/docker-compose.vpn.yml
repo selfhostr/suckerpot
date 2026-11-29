@@ -1,0 +1,145 @@
+# VPN egress overlay: the hub's own WireGuard tunnel, the only way out for the worker and the admin
+# CLI. Use it whenever the hub host shares its public address with a node (for example a hub VM
+# behind the same home router as the sensors): direct egress would send RDAP lookups, report mail,
+# list fetches and abuse.ch submissions from that address. Put it LAST:
+#
+#   docker compose -f docker-compose.yml -f docker-compose.tunnel.yml -f docker-compose.vpn.yml up -d --build
+#
+# (without the tunnel overlay: -f docker-compose.yml -f docker-compose.vpn.yml)
+#
+# What it adds:
+# - hub-vpn: the node's vpn service (same gluetun image pinned by digest, same entrypoint and
+#   health check from ../vpn/) with the WireGuard settings of hub/.env. It serves an
+#   authenticated HTTP proxy on hub-egress (internal) and is the only member of hub-vpn-uplink.
+# - hub-worker and hub-admin: on hub-internal and hub-egress only (both internal: no default
+#   route), with HTTPS_PROXY/HTTP_PROXY pointing at hub-vpn. The worker's egress check
+#   (hub/hub/egress_check.py) runs as with any proxy: a default route still makes it refuse to start.
+# - hub-out becomes internal, so even a wrong file order leaves no direct route out.
+# Every WireGuard value and the proxy password are required: compose refuses to start without
+# them. HUB_EGRESS_PROXY and HUB_EGRESS_NETWORK (an external proxy) must stay unset with this
+# overlay: compose refuses to start when either is set.
+# Needs Docker Compose 2.24 or newer (!override).
+
+x-vpn-only: &vpn-only
+  # Fails when an external proxy is also configured: one egress path, never two.
+  HUB_VPN_OVERLAY: "on${HUB_EGRESS_PROXY:+${HUB_VPN_CONFLICT_NEVER_SET:?HUB_EGRESS_PROXY must be unset with docker-compose.vpn.yml}}${HUB_EGRESS_NETWORK:+${HUB_VPN_CONFLICT_NEVER_SET:?HUB_EGRESS_NETWORK must be unset with docker-compose.vpn.yml}}"
+  HTTPS_PROXY: http://egress:${HUB_VPN_PROXY_PASSWORD:?HUB_VPN_PROXY_PASSWORD must be set}@hub-vpn:8888
+  HTTP_PROXY: http://egress:${HUB_VPN_PROXY_PASSWORD:?HUB_VPN_PROXY_PASSWORD must be set}@hub-vpn:8888
+  NO_PROXY: hub-db,localhost,127.0.0.1
+
+services:
+  hub-worker:
+    networks: !override [hub-internal, hub-egress]
+    environment:
+      <<: *vpn-only
+    depends_on:
+      hub-vpn:
+        condition: service_healthy
+
+  hub-admin:
+    networks: !override [hub-internal, hub-egress]
+    environment:
+      <<: *vpn-only
+    depends_on:
+      hub-vpn:
+        condition: service_healthy
+
+  # Same image and settings as the node's vpn service (../docker-compose.yml); keep them in step.
+  hub-vpn:
+    image: qmcgaw/gluetun:v3.41.3@sha256:fa19cc76b2af13d57a8d3dc3066f2ada061b1c761b8aecf989b3877c0486e027
+    read_only: true
+    cap_drop: [ALL]
+    # gluetun runs as root to program iptables; with everything else dropped that root keeps
+    # NET_ADMIN only.
+    cap_add: [NET_ADMIN]
+    devices: ["/dev/net/tun:/dev/net/tun"]
+    security_opt: ["no-new-privileges:true"]
+    logging:
+      driver: json-file
+      options: { max-size: "5m", max-file: "3" }
+    # The node's entrypoint: no uploaded wg.env exists here (nothing is mounted on /vpn-config),
+    # so it uses the WireGuard values below, keeps the IPv4 addresses only and runs gluetun.
+    entrypoint: ["/bin/sh", "/vpn/entrypoint.sh"]
+    sysctls:
+      net.ipv4.conf.all.src_valid_mark: "1"
+    environment:
+      TZ: UTC
+      PUID: "65534"
+      PGID: "65534"
+      VPN_SERVICE_PROVIDER: custom
+      VPN_TYPE: wireguard
+      VPN_INTERFACE: wg0
+      WIREGUARD_IMPLEMENTATION: userspace
+      WIREGUARD_PRIVATE_KEY: ${HUB_VPN_WG_PRIVATE_KEY:?HUB_VPN_WG_PRIVATE_KEY must be set}
+      WIREGUARD_PUBLIC_KEY: ${HUB_VPN_WG_PEER_PUBLIC_KEY:?HUB_VPN_WG_PEER_PUBLIC_KEY must be set}
+      WIREGUARD_ADDRESSES: ${HUB_VPN_WG_ADDRESSES:?HUB_VPN_WG_ADDRESSES must be set}
+      WIREGUARD_ENDPOINT_IP: ${HUB_VPN_WG_ENDPOINT_IP:?HUB_VPN_WG_ENDPOINT_IP must be set}
+      WIREGUARD_ENDPOINT_PORT: ${HUB_VPN_WG_ENDPOINT_PORT:?HUB_VPN_WG_ENDPOINT_PORT must be set}
+      WIREGUARD_PERSISTENT_KEEPALIVE_INTERVAL: 25s
+      # gluetun's default DNS over TLS to a public resolver, through the tunnel.
+      DNS_UPSTREAM_IPV6: "off"
+      DNS_KEEP_NAMESERVER: "off"
+      BLOCK_MALICIOUS: "off"
+      BLOCK_SURVEILLANCE: "off"
+      BLOCK_ADS: "off"
+      HTTPPROXY: "on"
+      HTTPPROXY_LISTENING_ADDRESS: ":8888"
+      HTTPPROXY_STEALTH: "on"
+      HTTPPROXY_LOG: "off"
+      HTTPPROXY_USER: egress
+      HTTPPROXY_PASSWORD: ${HUB_VPN_PROXY_PASSWORD:?HUB_VPN_PROXY_PASSWORD must be set}
+      SHADOWSOCKS: "off"
+      # The control server stays read-only (../vpn/control-auth.toml); nothing on the hub uses it,
+      # and it is reachable on hub-egress only.
+      HTTP_CONTROL_SERVER_ADDRESS: ":8000"
+      HTTP_CONTROL_SERVER_LOG: "off"
+      HTTP_CONTROL_SERVER_AUTH_CONFIG_FILEPATH: /gluetun/auth/config.toml
+      HTTP_CONTROL_SERVER_AUTH_DEFAULT_ROLE: "{}"
+      # The exit address, readable with: docker compose exec hub-vpn cat /gluetun/ip
+      PUBLICIP_ENABLED: "on"
+      PUBLICIP_FILE: /gluetun/ip
+      HEALTH_TARGET_ADDRESSES: "1.1.1.1:443,9.9.9.9:443"
+      HEALTH_SMALL_CHECK_TYPE: dns
+      HEALTH_RESTART_VPN: "on"
+      VERSION_INFORMATION: "off"
+      UPDATER_PERIOD: "0"
+      # FIREWALL_OUTBOUND_SUBNETS must stay unset: it would open LAN routes outside the tunnel.
+    volumes:
+      - ../vpn/control-auth.toml:/gluetun/auth/config.toml:ro
+      - ../vpn/entrypoint.sh:/vpn/entrypoint.sh:ro
+      - ../vpn/health.sh:/vpn/health.sh:ro
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=8m,mode=0755
+      - /gluetun:rw,noexec,nosuid,nodev,size=8m,mode=0755
+      - /run/wireguard:rw,noexec,nosuid,nodev,size=1m
+    # gluetun cannot rewrite /etc/resolv.conf on a read-only root: its own DNS server forwards
+    # through the tunnel, so name lookups never use Docker's resolver.
+    dns: ["127.0.0.1"]
+    networks: [hub-vpn-uplink, hub-egress]
+    mem_limit: 256m
+    memswap_limit: 256m
+    cpus: 0.5
+    pids_limit: 64
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "/bin/sh", "/vpn/health.sh"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    # no ports: nothing is published
+
+networks:
+  # The tunnel handshake leaves through this bridge; hub-vpn is its only member.
+  hub-vpn-uplink:
+    driver: bridge
+    enable_ipv6: false
+    driver_opts:
+      com.docker.network.bridge.enable_icc: "false"
+  # hub-vpn <-> hub-worker, hub-admin: the HTTP proxy. Internal: no route out.
+  hub-egress:
+    internal: true
+    enable_ipv6: false
+  # No direct route out in this mode, whatever the file order.
+  hub-out:
+    internal: true

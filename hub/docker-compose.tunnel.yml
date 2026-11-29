@@ -5,7 +5,8 @@
 #
 # What changes: Caddy serves plain HTTP on one unprivileged port (Caddyfile.tunnel).
 # Outbound traffic of the worker and the admin CLI depends on HUB_EGRESS_PROXY:
-# - unset: direct egress through the base file's hub-out network (a hub on its own machine);
+# - unset: direct egress through the base file's hub-out network (a hub with a public address of
+#   its own; never one that shares its address with a node: add docker-compose.vpn.yml, last);
 # - set: an existing authenticated HTTP proxy (a VPN gateway) is the only way out. The two
 #   services join the proxy's network (HUB_EGRESS_NETWORK) instead of hub-out, so no service keeps
 #   a direct route out, and report mail goes through the proxy too (a CONNECT tunnel, then TLS).
