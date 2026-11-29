@@ -2,6 +2,8 @@
 
 Before ``alembic upgrade``, the TimescaleDB extension is updated to the version the db image
 ships when it is older (suckerpot_db.extension). A failed update stops here: no migration runs.
+After it, compressed event chunks whose bloom indexes an older TimescaleDB built are rebuilt by a
+background job (suckerpot_db.bloom_rebuild).
 
 Policy: owner, ingest and api database passwords are at least 24 characters long and pairwise
 distinct; the optional collector and analyzer passwords (M21) follow the same rules when set,
@@ -19,6 +21,8 @@ from collections.abc import Mapping
 
 from sqlalchemy.ext.asyncio import create_async_engine
 
+from suckerpot_db.bloom_rebuild import INTERVAL as BLOOM_INTERVAL
+from suckerpot_db.bloom_rebuild import apply_bloom_rebuild
 from suckerpot_db.diskguard import DiskGuardError, apply_disk_guard
 from suckerpot_db.engine import database_url_from_env
 from suckerpot_db.extension import ExtensionError, update_timescaledb
@@ -91,7 +95,30 @@ def main(argv: list[str] | None = None) -> None:
             )
             sys.exit(1)
         print(f"migrate: retention policies applied (raw events kept {days} days)", file=sys.stderr)
+        schedule_bloom_rebuild()
     sys.exit(rc)
+
+
+def schedule_bloom_rebuild() -> None:
+    """Rebuild legacy bloom indexes in the background (suckerpot_db.bloom_rebuild).
+
+    Never fatal: the data is correct either way, only lookups over old chunks are slower.
+    """
+    try:
+        left = asyncio.run(_apply_bloom_rebuild())
+    except Exception as exc:
+        print(
+            f"migrate: scheduling the bloom index rebuild failed ({type(exc).__name__}); "
+            "old compressed chunks are read without their bloom indexes",
+            file=sys.stderr,
+        )
+        return
+    if left:
+        print(
+            f"migrate: {left} compressed event chunks have bloom indexes from an older "
+            f"TimescaleDB; rebuilding one every {BLOOM_INTERVAL} in the background",
+            file=sys.stderr,
+        )
 
 
 def update_extension() -> None:
@@ -124,6 +151,15 @@ async def _apply_roles() -> None:
     try:
         async with engine.begin() as conn:
             await conn.run_sync(apply_roles)
+    finally:
+        await engine.dispose()
+
+
+async def _apply_bloom_rebuild() -> int | None:
+    engine = create_async_engine(database_url_from_env())
+    try:
+        async with engine.begin() as conn:
+            return await conn.run_sync(apply_bloom_rebuild)
     finally:
         await engine.dispose()
 
