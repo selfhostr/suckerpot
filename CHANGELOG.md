@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+
+- Network: the standby hub is known to nodes.
+
 ## [0.16.3] - 2026-11-29
 
 ### Added

@@ -492,10 +492,16 @@ def test_effective_prefers_explicit_environment_value() -> None:
 def test_defaults_file_names_no_private_values() -> None:
     text = (REPO / "config" / "network-defaults.env").read_text()
     assert not re.search(r"\b(?:10|192\.168|172\.(?:1[6-9]|2\d|3[01]))\.\d+\.\d+", text)
-    # the product name may appear only inside the two public hostnames (owner decision 2026-11-04)
-    stripped = text.replace("suckerpot-hub.selfhostr.io", "").replace(
-        "suckerpot-feeds.selfhostr.io", ""
-    )
+    # the product name may appear only inside the public hostnames of the hub and the feed, and
+    # of their standby (owner decision 2026-11-04)
+    stripped = text
+    for host in (
+        "suckerpot-hub.selfhostr.io",
+        "suckerpot-feeds.selfhostr.io",
+        "suckerpot-hub2.selfhostr.io",
+        "suckerpot-feeds2.selfhostr.io",
+    ):
+        stripped = stripped.replace(host, "")
     assert "suckerpot" not in stripped.lower()
 
 
