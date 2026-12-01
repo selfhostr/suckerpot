@@ -382,12 +382,31 @@ def test_migrate_drops_the_variables_of_the_removed_llm_explainer(
     assert (sandbox.root / ".env").read_text() == text
 
 
+_STANDBY_PLACEHOLDERS = {
+    "NETWORK_HUB_STANDBY_URL": "<STANDBY_HUB_URL>",
+    "NETWORK_HUB_STANDBY_KEY": "<STANDBY_HUB_KEY>",
+    "NETWORK_FEED_STANDBY_URL": "<STANDBY_FEED_URL>",
+    "NETWORK_FEED_STANDBY_KEY": "<STANDBY_FEED_KEY>",
+}
+
+
+def _defaults_without_standby() -> str:
+    """The release's network defaults with the standby lines back to their placeholders ("no
+    standby"), whatever standby the release pins: the tests below add their own."""
+    real = (ROOT / "config" / "network-defaults.env").read_text(encoding="utf-8")
+    out = []
+    for line in real.splitlines():
+        key = line.split("=", 1)[0]
+        out.append(f"{key}={_STANDBY_PLACEHOLDERS[key]}" if key in _STANDBY_PLACEHOLDERS else line)
+    return "\n".join(out) + "\n"
+
+
 def test_migrate_rebuilds_the_hubproxy_allow_list_of_a_direct_participant(
     sandbox: Sandbox, parse_env: Callable[[Path], dict[str, str]]
 ) -> None:
     """M40: HUBPROXY_ALLOW follows the release's hub URLs (standby included), with the feed hosts
     only when the install fetches the feed, and never grows past the hosts of the release."""
-    defaults = (ROOT / "config" / "network-defaults.env").read_text(encoding="utf-8")
+    defaults = _defaults_without_standby()
     (sandbox.root / "config").mkdir(exist_ok=True)
     hub, feed = "suckerpot-hub.selfhostr.io:443", "suckerpot-feeds.selfhostr.io:443"
     feeds_on = "NETWORK_FEED_ENABLED=true\n"
@@ -440,7 +459,7 @@ def test_set_refuses_a_hub_list_that_repeats_a_host(sandbox: Sandbox) -> None:
 
 
 def _direct_participant(sandbox: Sandbox, extra: str = "") -> str:
-    defaults = (ROOT / "config" / "network-defaults.env").read_text(encoding="utf-8")
+    defaults = _defaults_without_standby()
     (sandbox.root / "config").mkdir(exist_ok=True)
     (sandbox.root / "config" / "network-defaults.env").write_text(defaults, encoding="utf-8")
     hub, feed = "suckerpot-hub.selfhostr.io:443", "suckerpot-feeds.selfhostr.io:443"

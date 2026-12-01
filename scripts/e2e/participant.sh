@@ -195,7 +195,15 @@ log "installed"
   echo "NETWORK_HUB_KEY=$hub_key"
   echo "NETWORK_INTERVAL_S=30"
 } >> "$work/.env"
-dc up -d --no-build --no-deps --wait --wait-timeout 120 ingest > /dev/null 2>&1 || fatal "ingest did not restart with the test hub settings"
+# The installer built HUBPROXY_ALLOW from the shipped defaults, the standby hub included (M40).
+# Rebuild it from the hub set just written, as env-set.sh does: the egress gate stays closed
+# (direct_allow_mismatch) while hubproxy allows a host outside the node's scope.
+feeds=0
+[ "$(envget NETWORK_FEED_ENABLED)" = true ] && feeds=1
+allow=$(cd "$work" && bash -c '. scripts/lib/env.sh && hubproxy_allow "$1"' _ "$feeds") \
+  || fatal "could not rebuild HUBPROXY_ALLOW for the test hub"
+(cd "$work" && bash -c '. scripts/lib/env.sh && env_set_line .env HUBPROXY_ALLOW "$1"' _ "$allow")
+dc up -d --no-build --no-deps --wait --wait-timeout 120 hubproxy ingest > /dev/null 2>&1 || fatal "ingest did not restart with the test hub settings"
 
 # ---------------------------------------------------------------- 4. the participant stack
 log "checking the participant stack"

@@ -146,7 +146,16 @@ def test_the_installer_allow_list_is_inside_the_scope() -> None:
     # of the package data (test_host_mirror_is_identical_to_package_data in netproto). Its hosts
     # must be what the gate scopes to, computed here from the package defaults.
     mirror = defaults.parse((REPO / "config" / "network-defaults.env").read_text("utf-8"))
-    hosts = {urlsplit(mirror[n]).hostname for n in ("NETWORK_HUB_URL", "NETWORK_FEED_URL")}
+    names = (
+        "NETWORK_HUB_URL",
+        "NETWORK_FEED_URL",
+        "NETWORK_HUB_STANDBY_URL",
+        "NETWORK_FEED_STANDBY_URL",
+    )
+    # A standby still at its <PLACEHOLDER> is "no standby" and adds no host.
+    hosts = {
+        urlsplit(mirror[n]).hostname for n in names if mirror.get(n, "").startswith("https://")
+    }
     assert hosts == egress_settings(_direct_env()).scope_hosts
 
 
