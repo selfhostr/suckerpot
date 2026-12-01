@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 # Build context: repository root. Standard library only: the venv holds just the package itself.
-FROM ghcr.io/astral-sh/uv:0.13.7 AS uv
+FROM ghcr.io/astral-sh/uv:0.13.10 AS uv
 
 FROM python:3.15.2-slim-trixie AS builder
 COPY --from=uv /uv /usr/local/bin/uv
