@@ -85,7 +85,7 @@ x-feed-env: &feed-env
 services:
   caddy:
     # 2.10.2 answers 206 to a plain gzip request on precompressed files; 2.11.x does not.
-    image: caddy:2.11.9-alpine@sha256:71d41fe4b1ae92a058abc87afe614178b996d8a6b96d0f4c71ae30606e5927e3
+    image: caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
     <<: *hardening
     user: "65532:65532"
     # The Caddy binary carries the file capability cap_net_bind_service; with every capability
