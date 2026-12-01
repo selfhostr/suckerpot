@@ -17,7 +17,7 @@
 services:
   # Fixes the owner of two volumes, as scripts/ensure-volumes.sh does for the real external ones.
   backups-init:
-    image: timescale/timescaledb:2.31.0-pg17@sha256:b56a3f51991df1f79d0c1a0841cad5c5fa8058fdd6a3ee6886394a6d4c174538
+    image: timescale/timescaledb:2.32.1-pg17@sha256:2f5e6969faa5cd7f4b075d65f124e30dc50d456b7b807e5c1acd9d51ba7df51c
     user: "0:0"
     entrypoint: ["sh", "-c", "chown 70:70 /b && chown 10001:10001 /v"]
     read_only: true
