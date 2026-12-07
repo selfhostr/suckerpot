@@ -24,7 +24,9 @@ def directory(routes: dict[str, str]) -> RdapDirectory:
 
 async def test_krnic_redirect_is_followed() -> None:
     d = directory(
-        {"https://rdap.apnic.net/ip/211.63.225.145": "https://krnic.rdap.apnic.net/ip/211.63.225.145"}
+        {
+            "https://rdap.apnic.net/ip/211.63.225.145": "https://krnic.rdap.apnic.net/ip/211.63.225.145"
+        }
     )
     assert await d._get("https://rdap.apnic.net/ip/211.63.225.145", ALLOWED) == DOC
 
