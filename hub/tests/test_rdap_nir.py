@@ -8,7 +8,7 @@ import pytest
 from hub.reports.rdap import RdapDirectory, RdapError, host_allowed
 
 ALLOWED = frozenset({"rdap.apnic.net", "rdap.afrinic.net", "rdap.db.ripe.net"})
-DOC = {"entities": []}
+DOC: dict[str, list[object]] = {"entities": []}
 
 
 def directory(routes: dict[str, str]) -> RdapDirectory:
