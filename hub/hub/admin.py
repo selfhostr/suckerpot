@@ -974,6 +974,29 @@ async def _overdue_warning(session: AsyncSession, out: Out) -> None:
         )
 
 
+HELD_WARN_HOURS = 48
+
+
+async def _held_warning(session: AsyncSession, out: Out) -> None:
+    """One line when feed batches wait for review for more than 48 h (review mode, unpublished)."""
+    row = (
+        await session.execute(
+            text(
+                "SELECT count(*) AS n, min(run_at) AS oldest, min(serial) AS first FROM feed_runs "
+                "WHERE state = 'held' AND run_at < :due"
+            ),
+            {"due": utcnow() - timedelta(hours=HELD_WARN_HOURS)},
+        )
+    ).one()
+    if row.n:
+        out(
+            f"WARNING: {row.n} feed batch(es) held for review for more than {HELD_WARN_HOURS} h "
+            f"and not published, oldest from {row.oldest.isoformat()}; the feeds are frozen. "
+            "See `feeds diff <serial>`, then `feeds release` or `feeds discard`, "
+            "or set HUB_FEED_MODE=auto"
+        )
+
+
 async def _feeds(
     args: argparse.Namespace, session: AsyncSession, who: str, out: Out, settings: Settings | None
 ) -> int:
@@ -981,6 +1004,7 @@ async def _feeds(
     if args.action == "status":
         out(f"paused: {await _state(session, feed_job.PAUSED_KEY) == '1'}")
         await _overdue_warning(session, out)
+        await _held_warning(session, out)
         out(f"last status: {_safe(await _state(session, feed_job.STATUS_KEY))}")
         rows = await session.execute(
             text(
@@ -1342,6 +1366,7 @@ async def _status(session: AsyncSession, out: Out, settings: Settings) -> int:
         )
     ).all()
     out("node versions: " + (", ".join(f"{_safe(r.v)} {r.n}" for r in versions) or "no node"))
+    await _held_warning(session, out)
     return 0
 
 

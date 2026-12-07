@@ -5,6 +5,9 @@
 # TYPE  DATABASE     USER        ADDRESS            METHOD
 # The container's own socket (health check, psql through `docker compose exec`).
 local   all          all                            trust
+# The health check, which probes over TCP: on a fresh volume the image first runs a start-up server
+# on the socket only, so a socket probe would pass too early. Same trust as the socket above.
+host    hub          hub         127.0.0.1/32       trust
 # The replication user, from the other hub's WireGuard address only (a single /32 or /128).
 host    replication  replicator  192.0.2.2/32       scram-sha-256
 # The hub's own services (api, worker, admin, backup, migrate) on hub-internal: its fixed subnet,
