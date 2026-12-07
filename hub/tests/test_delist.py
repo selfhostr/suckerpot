@@ -718,6 +718,27 @@ async def test_status_and_list_warn_about_requests_past_the_sla(d_env: Env) -> N
         assert BOTS not in warn[0]
 
 
+@pytest.mark.integration
+async def test_status_warns_about_feed_batches_held_over_48_hours(d_env: Env) -> None:
+    env = d_env
+    assert not any("held" in line for line in (await cli(env, "feeds", "status"))[1])
+    async with env.worker() as s:
+        await s.execute(
+            text(
+                "INSERT INTO feed_runs (serial, run_at, state, counts) "
+                "VALUES (1, :at, 'held', CAST('{}' AS jsonb))"
+            ),
+            {"at": env.clock() - timedelta(hours=47)},
+        )
+        await s.commit()
+    assert not any("WARNING" in line for line in (await cli(env, "feeds", "status"))[1])
+    env.clock.advance(hours=2)
+    for argv in (("feeds", "status"), ("status",)):
+        code, lines = await cli(env, *argv)
+        warn = [line for line in lines if line.startswith("WARNING")]
+        assert code == 0 and len(warn) == 1 and "held for review for more than 48 h" in warn[0]
+
+
 async def _target(env: Env, kind: str, value: str, tid: str) -> None:
     async with env.worker() as s:
         await s.execute(

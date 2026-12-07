@@ -842,6 +842,21 @@ Commands that change something (`never add`, `feeds rebuild`, `reports approve`,
    iptables -A DOCKER-USER -i <hub-repl bridge> -j DROP
    ```
 
+   **Tailscale as the tunnel.** Tailscale installs its `ts-forward` chain at the head of `FORWARD`, before `DOCKER-USER`, so the rules above are skipped for tailnet traffic. It also marks every packet that enters by `tailscale0` (mark `0x40000`) and `ts-postrouting` masquerades the marked packets. `hub-db` then sees the gateway of the Docker network (`172.20.x.1`, in your case another address) instead of the peer's `100.x` address, and `pg_hba.conf` refuses it: `no pg_hba.conf entry for replication connection from host "172.20.x.1"`. Put an `ACCEPT` for the peer **before** `ts-forward`, at the head of `FORWARD`, so that the packet is neither marked nor masqueraded (adapt the bridge and the peer's tailnet address, and keep it across reboots, for example in a unit that runs after `tailscaled`):
+
+   ```bash
+   iptables -I FORWARD 1 -i tailscale0 -o <hub-repl bridge> -s <peer tailnet address> -p tcp --dport 5432 -j ACCEPT
+   ```
+
+   Keep a `DROP` for the rest of `tailscale0` traffic to port 5432 in the same place (before `ts-forward`). The userland proxy is not what rewrites the source.
+
+   **Editing `pg_hba.conf`.** The file is bind-mounted alone into `hub-db`. `sed -i` and `mv` create a new file (a new inode), and the container keeps reading the old one. Edit it in place, then reload:
+
+   ```bash
+   sed 's/OLD/NEW/' pg/pg_hba.conf > /tmp/pg_hba.new && cat /tmp/pg_hba.new > pg/pg_hba.conf
+   docker compose exec hub-db psql -U hub -d hub -c 'SELECT pg_reload_conf();'
+   ```
+
 ### Set up the standby
 
 1. Make **its own** keys: `gen-signing-key` and, if the feeds are on, `gen-feed-key` (see [First deployment](#first-deployment) and [The feed key](#the-feed-key)). Send the two **public** keys and the two public names to the project, to be pinned in a release (see [Publish the standby to nodes](#publish-the-standby-to-nodes)).

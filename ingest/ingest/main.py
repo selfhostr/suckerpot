@@ -119,6 +119,12 @@ async def keep_ingest_connected(conn: Any) -> None:
         log.warning("could not mark the ingest connection no-evict (%s)", type(exc).__name__)
 
 
+def request_stop(stop: asyncio.Event, sig: signal.Signals) -> None:
+    """Signal handler: the only voluntary way out of ingest. Say why before the clean exit 0."""
+    log.warning("received %s, stopping (clean exit, code 0)", signal.Signals(sig).name)
+    stop.set()
+
+
 async def run() -> None:
     settings = Settings.from_env()
     if missing := missing_default_streams(settings.streams):
@@ -329,7 +335,7 @@ async def run() -> None:
     ]
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGTERM, signal.SIGINT):
-        loop.add_signal_handler(sig, consumer.stop.set)
+        loop.add_signal_handler(sig, request_stop, consumer.stop, sig)
     try:
         await consumer.run()
     finally:
@@ -355,3 +361,4 @@ def main() -> None:
         level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s"
     )
     asyncio.run(run())
+    log.warning("ingest stopped, exiting with code 0")
