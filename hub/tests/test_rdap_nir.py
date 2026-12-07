@@ -43,7 +43,7 @@ async def test_other_registry_redirects_still_work() -> None:
         "http://krnic.rdap.apnic.net/ip/1",  # not https
         "https://krnic.rdap.apnic.net.evil.example/ip/1",
         "https://a.b.rdap.apnic.net/ip/1",  # one label only
-        "https://10.0.0.1/ip/1",
+        "https://198.51.100.7/ip/1",  # IP literal (documentation range)
         "https://127.0.0.1/ip/1",
         "https://localhost/ip/1",
     ],
