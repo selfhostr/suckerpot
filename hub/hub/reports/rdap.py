@@ -32,7 +32,7 @@ IANA_URL = "https://data.iana.org/rdap/{}.json"
 IANA_HOST = "data.iana.org"
 BOOTSTRAP_TTL_S = 24 * 3600
 # APNIC redirects to its national registries, served as <nir>.rdap.apnic.net (krnic, jpnic, twnic...).
-NIR_SUFFIX = ".rdap.apnic.net"
+APNIC_RDAP = "rdap.apnic.net"
 
 _PRIVATE_TLDS = frozenset(
     "local localhost internal lan home corp intranet localdomain private arpa invalid test onion".split()
@@ -69,8 +69,8 @@ def host_allowed(host: str, allowed: frozenset[str]) -> bool:
     """Bootstrap hosts, plus the APNIC national registries (one label under rdap.apnic.net)."""
     if host in allowed:
         return True
-    label = host.removesuffix(NIR_SUFFIX)
-    return host.endswith(NIR_SUFFIX) and "rdap.apnic.net" in allowed and _LABEL.match(label) is not None
+    label, _, parent = host.partition(".")
+    return parent == APNIC_RDAP and _LABEL.match(label) is not None and {APNIC_RDAP} <= allowed
 
 
 def valid_mailbox(raw: object) -> str | None:
