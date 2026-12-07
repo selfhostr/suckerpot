@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- Hub `feeds status` and `status` warn when feed batches have been held for review for more than 48 h.
+- Hub README: the Tailscale pitfall (`ts-forward` runs before `DOCKER-USER` and masquerades the peer) and how to edit the single-file `pg_hba.conf` mount.
+
+### Fixed
+
+- Hub RDAP follows the APNIC redirects to its national registries (`<nir>.rdap.apnic.net`), still refused for any other host.
+- Hub `hub-db` healthcheck uses the local socket: no more `FATAL` line in the log every 10 s.
+- Ingest logs the signal (and the clean exit) before it stops with code 0.
+
 ## [0.16.3] - 2026-11-29
 
 ### Added
