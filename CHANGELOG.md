@@ -15,7 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ### Fixed
 
 - Hub RDAP follows the APNIC redirects to its national registries (`<nir>.rdap.apnic.net`), still refused for any other host.
-- Hub `hub-db` healthcheck uses the local socket: no more `FATAL` line in the log every 10 s.
+- Hub `hub-db` with a `pg_hba.conf` (standby hub): the example admits the TCP health check from `127.0.0.1` (same trust as the socket), so no more `FATAL: no pg_hba.conf entry` line every 10 s. Existing hubs add the `host hub hub 127.0.0.1/32 trust` line to their `pg/pg_hba.conf` and reload. The health check keeps probing over TCP.
 - Ingest logs the signal (and the clean exit) before it stops with code 0.
 
 ## [0.16.3] - 2026-11-29

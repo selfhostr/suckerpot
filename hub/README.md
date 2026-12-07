@@ -850,6 +850,8 @@ Commands that change something (`never add`, `feeds rebuild`, `reports approve`,
 
    Keep a `DROP` for the rest of `tailscale0` traffic to port 5432 in the same place (before `ts-forward`). The userland proxy is not what rewrites the source.
 
+   **Health check line.** `hub-db`'s health check probes `127.0.0.1` over TCP (a socket probe passes during the image's start-up server, before TCP is open). Keep the `host hub hub 127.0.0.1/32 trust` line of the example, or the log gets a `no pg_hba.conf entry for host "127.0.0.1"` line every 10 s.
+
    **Editing `pg_hba.conf`.** The file is bind-mounted alone into `hub-db`. `sed -i` and `mv` create a new file (a new inode), and the container keeps reading the old one. Edit it in place, then reload:
 
    ```bash
