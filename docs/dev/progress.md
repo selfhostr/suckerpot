@@ -446,6 +446,15 @@ Newest entries at the bottom. One entry per milestone or significant step: date,
 - The participant installer asks its questions first (consent, node name, country checked against a local GeoIP database only), then runs alone with a progress bar and a log.
 - The ingest image gets `python -m ingest.network.cli update`, used by `participant.sh set-name` and `set-country`. No API change, no database change and no migration.
 
+## 2026-12-07: v0.16.4 (field report from production: RDAP NIR redirects, hub-db log noise, held feeds)
+
+- One pull request since v0.16.3 (#234). The details are in `CHANGELOG.md`.
+- Hub RDAP follows the APNIC redirects to its national registries, each hop still checked.
+- `hub-db` with a `pg_hba.conf`: the example admits the TCP health check, which stays on TCP (#117); existing standby hubs add one line and reload.
+- Hub `feeds status` and `status` warn when batches have waited more than 48 h for review; README notes on Tailscale and the single-file `pg_hba.conf` mount.
+- Ingest logs the signal before a clean exit.
+- No schema migration.
+
 ## 2026-11-29: v0.16.3 (migration feedback: hub VPN, restore on a fresh host, Proxmox, intel timeout)
 
 - Five pull requests since v0.16.2 (#218 to #222). The details are in `CHANGELOG.md`.
