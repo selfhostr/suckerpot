@@ -1,6 +1,6 @@
 # Small image so that the entrypoint and config are baked in and the container
 # can run with a read-only root filesystem, as a non-root user, with no bind mounts.
-FROM valkey/valkey:9.1.3-alpine3.24@sha256:bf09d58e96d6b4524a15396b65b242bbe18beebbcc15a04d8ee75ddac62fae0b
+FROM valkey/valkey:9.2.1-alpine3.24@sha256:3ad5a213cb1bc2fd4a113c89b6248a88655a6bf1dda69519d04e03cd3e3d2742
 
 COPY redis.conf /etc/redis/redis.conf
 COPY entrypoint.sh /usr/local/bin/suckerpot-redis-entrypoint
