@@ -99,7 +99,7 @@ services:
   # test container that mounts the volume, Caddy serves it, and a REAL minisign answers
   # verify/sign requests dropped in the `verify-io` volume (tests/e2e/minisign-daemon.sh).
   feeds-init:
-    image: alpine:3.24@sha256:3f4d6b32e26703c6082839234f43769d5046b3ac7c910033911d1e71d8cd630a
+    image: alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
     <<: *hardening
     user: "0:0"
     command: ["chmod", "0777", "/srv/feeds", "/io"]
@@ -112,7 +112,7 @@ services:
     # Upstream minisign from the pinned Alpine release. Interoperability check only.
     build:
       dockerfile_inline: |
-        FROM alpine:3.24@sha256:3f4d6b32e26703c6082839234f43769d5046b3ac7c910033911d1e71d8cd630a
+        FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
         RUN apk add --no-cache minisign=0.11-r1
     <<: *hardening
     user: "10002:10002"
