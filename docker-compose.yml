@@ -76,7 +76,7 @@ services:
       start_period: 5s
 
   db:
-    image: timescale/timescaledb:2.31.0-pg17@sha256:b56a3f51991df1f79d0c1a0841cad5c5fa8058fdd6a3ee6886394a6d4c174538
+    image: timescale/timescaledb:2.32.1-pg17@sha256:2f5e6969faa5cd7f4b075d65f124e30dc50d456b7b807e5c1acd9d51ba7df51c
     <<: *hardening
     # Run directly as the image's "postgres" user (uid 70) instead of starting as
     # root and dropping privileges. The data volume is initialised from the image
@@ -178,7 +178,7 @@ services:
   # route out. It uses the database OWNER account (like `migrate`), because pg_dump needs to read
   # every table; a dedicated read-only role is possible later. The image ships a matching pg_dump.
   backup:
-    image: timescale/timescaledb:2.31.0-pg17@sha256:b56a3f51991df1f79d0c1a0841cad5c5fa8058fdd6a3ee6886394a6d4c174538
+    image: timescale/timescaledb:2.32.1-pg17@sha256:2f5e6969faa5cd7f4b075d65f124e30dc50d456b7b807e5c1acd9d51ba7df51c
     <<: *hardening
     user: "70:70"
     entrypoint: ["/bin/sh", "/backup-service.sh"]
